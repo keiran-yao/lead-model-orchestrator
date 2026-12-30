@@ -38,8 +38,8 @@ export class Gateway {
   configure(pool: Pool) { this.router.configure(pool) }
   beginTurn(pool: Pool, id: string) { this.router.beginTurn(pool, id) }
   stats() { return this.router.stats() }
-  select(pool: Pool, payload: object, kind: Capability, excluded?: Model[]) {
-    return this.router.select(pool, payload, kind, excluded)
+  select(pool: Pool, payload: object, kind: Capability, excluded?: Model[], workerPayload?: object) {
+    return this.router.select(pool, payload, kind, excluded, workerPayload)
   }
 
   constructor(private readonly credential: Credentials, private readonly fetcher: typeof fetch = fetch,

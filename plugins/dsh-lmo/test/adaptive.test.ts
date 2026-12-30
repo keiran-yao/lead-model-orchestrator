@@ -273,7 +273,7 @@ test('resilient read can transfer only after the configured server bound, before
   assert.equal(trace.attempts[1].requestedModel, 'local')
 })
 
-test('cold start picks a qualified worker and keeps reasoning on for cross-row analysis', async () => {
+test('healthy primary stays preferred and worker reasoning remains task-specific', async () => {
   const { classifyRead, thinkingFor } = await import('../src/step-policy.ts')
   const classify = (content: string) => classifyRead([{ role: 'user', content }])
   assert.equal(classify('提取编号仅输出编号：工单编号 T01'), 'extract')
@@ -283,10 +283,10 @@ test('cold start picks a qualified worker and keeps reasoning on for cross-row a
   assert.equal(thinkingFor('another-provider', 'analysis'), undefined)
   const r = new Router()
   r.configure(pool)
-  assert.equal(r.select(pool, { ...payload, preferWorker: true }, 'read').id, 'local')
+  for (let i = 0; i < 60; i++) assert.equal(r.select(pool, payload, 'read').id, 'lead')
   assert.equal(r.select({ ...pool, workers: [{ ...pool.workers[0], capabilities: ['analysis'] }] },
-    { ...payload, preferWorker: true }, 'read').id, 'lead')
-  assert.equal(r.select({ ...pool, mode: 'primary' }, { ...payload, preferWorker: true }, 'read').id, 'lead')
+    payload, 'read').id, 'lead')
+  assert.equal(r.select({ ...pool, mode: 'primary' }, payload, 'read').id, 'lead')
 })
 
 test('post-read handoff preserves tool IDs, removes private reasoning and refuses write tools', async () => {
@@ -409,7 +409,7 @@ test('code review stays on the lead when read is the only substitute qualificati
   assert.equal(trace.attempts[0].requestedModel, 'lead')
 })
 
-test('only small extraction prefers a worker without health evidence. Slow read calls move follow-up without replay', async () => {
+test('healthy primary handles small extraction; slow read calls move follow-up without replay', async () => {
   const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], id: 'qwen38-fp8' }] })
   const sent: any[] = []
   const gateway = new Gateway(async () => 'test', async (_, init) => {
@@ -433,7 +433,107 @@ test('only small extraction prefers a worker without health evidence. Slow read 
   await run([user('读取后只返回status值'),
     { role: 'assistant', content: [{ type: 'tool-call', name: 'read', id: 'x', arguments: '{}' }] },
     { role: 'tool', toolCallId: 'x', content: [{ type: 'text', text: '{"status":"ok"}' }] }], [{ name: 'read' }])
-  assert.deepEqual(sent.map(b => b.model), ['qwen38-fp8', 'lead', 'lead', 'qwen38-fp8'])
+  assert.deepEqual(sent.map(b => b.model), ['lead', 'lead', 'lead', 'qwen38-fp8'])
   assert.equal(sent[3].chat_template_kwargs.enable_thinking, false)
   assert.equal(sent[3].messages.at(-1).tool_call_id, 'x')
+})
+
+
+test('host permission must be positively resolved and cannot be inferred from text', async () => {
+  const { hostReadOnly } = await import('../src/turn-guard.ts')
+  const session = { id: 's' }
+  let mode = 'read-only'
+  const ctx = { get: (_: string) => ({ resolve: (input: any) => {
+    assert.equal(input.session, session); return { mode }
+  } }) }
+  assert.equal(hostReadOnly(ctx, session), true)
+  mode = 'workspace-write'
+  assert.equal(hostReadOnly(ctx, session), false)
+  assert.equal(hostReadOnly({ get: () => undefined }, session), false)
+  assert.equal(hostReadOnly({ get: () => { throw Error('unavailable') } }, session), false)
+  assert.equal(hostReadOnly(ctx, undefined), false)
+})
+
+test('verified read-only host: healthy primary keeps full tools; slow primary moves only the allowed read continuation', async () => {
+  const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], id: 'qwen38-fp8' }] })
+  const sent: any[] = []
+  let unexpected = false
+  const gateway = new Gateway(async () => 'test', async (_, init) => {
+    const body = JSON.parse(String(init?.body)); sent.push(body)
+    const delta = unexpected ? { tool_calls: [{ id: 'bad', index: 0, function: { name: 'lmo_apply_patch', arguments: '{}' } }] } : { content: 'ok' }
+    return new Response('data: ' + JSON.stringify({ choices: [{ delta, finish_reason: unexpected ? 'tool_calls' : 'stop' }] }) + '\n\n')
+  })
+  gateway.configure(policy)
+  const trace: TurnTrace = { session: 'scoped', turn: 1, startedAt: Date.now(), signal, include: new Set(), attempts: [], readOnlyScope: true }
+  const route = new LeadRoute(() => policy, gateway, {} as any, () => trace)
+  const tools = ['read', 'grep', 'lmo_apply_patch', 'lmo_dispatch', 'lmo_collect', 'lmo_rollback_patch'].map(name => ({ name, parameters: {} }))
+  const user = (text: string) => ({ role: 'user', content: [{ type: 'text', text }] })
+  const runtime = { ...user('Runtime policy: read-only'), source: { kind: 'runtime-context' } }
+  const messages = [user('读取后只返回status值'),
+    { role: 'assistant', content: [{ type: 'reasoning', text: 'private paired thought' }, { type: 'tool-call', name: 'read', id: 'x', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'x', content: [{ type: 'text', text: '{"status":"ok"}' }] }, runtime,
+    { role: 'system', content: [{ type: 'text', text: 'Host refreshes the system context.' }] }]
+  const run = (history: any[]) => Array.fromAsync(route.stream({ provider: 'lmo', model: 'lmo', sessionId: trace.session, signal, messages: history, tools }))
+  await run([user('提取编号：T91'), runtime])
+  assert.equal(sent[0].model, 'lead')
+  assert.deepEqual(sent[0].tools.map((t: any) => t.function.name), tools.map(t => t.name))
+  assert.equal(trace.attempts[0].phase, 'read-route')
+  const permit = await gateway.router.acquire(policy.endpoints[0], sent[0], signal, 'read')
+  gateway.router.dispatch(permit); permit!.started! -= 6000
+  gateway.router.packet(permit, { choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }); gateway.router.finish(permit)
+  await run(messages)
+  assert.equal(sent[1].model, 'qwen38-fp8')
+  assert.deepEqual(sent[1].tools.map((t: any) => t.function.name), ['read', 'grep'])
+  assert.equal(sent[1].messages.find((m: any) => m.role === 'assistant').reasoning_content, undefined)
+  assert.equal(sent[1].messages.find((m: any) => m.role === 'tool').tool_call_id, 'x')
+  assert.equal(sent[1].messages.at(-2).content, 'Runtime policy: read-only')
+  assert.match(sent[1].messages.at(-1).content, /Read-only routing/)
+  assert.equal(trace.attempts[1].step, 'tool-field')
+  assert.equal(sent[1].chat_template_kwargs.enable_thinking, false)
+  // Unexpected mutation from a substitute never produces even a partial call.
+  unexpected = true
+  const count = sent.length
+  const stream = route.stream({ provider: 'lmo', model: 'lmo', sessionId: trace.session, signal, messages, tools })
+  await assert.rejects(stream.next(), /UNEXPECTED_TOOL/)
+  assert.equal(sent.length, count + 1)
+  unexpected = false
+  // Writable/unknown host policy cannot narrow and switch the mixed catalog.
+  trace.readOnlyScope = false
+  await run(messages)
+  assert.equal(sent.at(-1).model, 'lead')
+  assert.equal(sent.at(-1).messages.find((m: any) => m.role === 'assistant').reasoning_content, 'private paired thought')
+  // A prior unknown or write call cannot migrate even in a verified read-only host.
+  trace.readOnlyScope = true
+  const unsafe = [...messages]; unsafe[1] = { role: 'assistant', content: [{ type: 'tool-call', name: 'lmo_apply_patch', id: 'x', arguments: '{}' }] }
+  await run(unsafe)
+  assert.equal(sent.at(-1).model, 'lead')
+  assert.equal(trace.attempts.at(-1)?.phase, 'primary')
+})
+
+
+test('recent small-input stall affects larger read continuation but a large-input stall is not applied to a smaller request', async () => {
+  let now = 0
+  const r = new Router(undefined, () => now)
+  r.configure(pool)
+  const big = { ...payload, messages: [{ role: 'user', content: 'x'.repeat(18000) }] }
+  async function sample(input: object, ms: number) {
+    const permit = await r.acquire(pool.endpoints[0], input, signal, 'read')
+    r.dispatch(permit); now += ms
+    r.packet(permit, { choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }); r.finish(permit)
+  }
+  await sample(big, 6000)
+  assert.equal(r.select(pool, payload, 'read').id, 'lead')
+  await sample(payload, 6000)
+  assert.equal(r.select(pool, big, 'read').id, 'local')
+  await sample(payload, 100)
+  assert.equal(r.select(pool, payload, 'read').id, 'lead')
+  now += 31000
+  assert.equal(r.select(pool, big, 'read').id, 'lead')
+})
+
+test('code review remains primary qualified even after a read result', async () => {
+  const { classifyRead } = await import('../src/step-policy.ts')
+  assert.equal(classifyRead([{ role: 'user', content: '代码审查并定位越界问题' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 's', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 's', content: 'code' }, { role: 'system', content: 'runtime' }]), 'review')
 })

@@ -17,7 +17,7 @@ import { exportDiagnostics } from './diagnostics.ts'
 import { routing } from './engineering.ts'
 import { TurnHistory, type TurnTrace } from './turn-history.ts'
 import { SessionIds } from './session-ids.ts'
-import { requireWritable } from './turn-guard.ts'
+import { hostReadOnly, requireWritable } from './turn-guard.ts'
 import { inspectSource } from './source-inspection.ts'
 
 const [{ default: z }, { credentialRef }, { defineTool }, { attributionHeaders }] = await Promise.all([
@@ -206,7 +206,10 @@ export function apply(ctx: any, config: any) {
     const selection = step.modelSelection ?? step.agent.model?.current()
     const usesLmo = selection?.provider === ROUTE && selection?.model === MODEL
     const previous = activeTurns.get(session)
-    if (previous?.turn === step.turn) return decision
+    if (previous?.turn === step.turn) {
+      previous.readOnlyScope = decision.kind === 'enter' && hostReadOnly(ctx, step.agent.session)
+      return decision
+    }
     if (!usesLmo && !config.observeBaseline) {
       if (activeTurns.delete(session)) tasks.cancel(session)
       activity.discardTurn(session)
@@ -234,7 +237,7 @@ export function apply(ctx: any, config: any) {
       cwd: step.agent.session.header.cwd, include,
       routing: usesLmo && pool ? routing(pool, off ? 'primary_only' : preview ? 'preview' : force ? 'requested'
         : report ? 'report' : input ? 'direct' : eligible ? 'no_direct_match' : 'context_or_policy') : undefined,
-      off, force, preview,
+      off, force, preview, readOnlyScope: hostReadOnly(ctx, step.agent.session),
       pressure: pool ? tasks.workerPoolUnderPressure(pool) : false })
     return decision
   }, { global: true })
