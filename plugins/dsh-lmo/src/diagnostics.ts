@@ -12,7 +12,7 @@ function project(t: any, session: string) {
   const usage = (row: any) => row.usage && Object.fromEntries(Object.entries(row.usage)
     .filter(([key, value]) => /Tokens$/.test(key) && typeof value === 'number'))
   return {
-    session, ...fields(t, 'version startedAt turn elapsedMs collectWaitMs workerLeadOverlapMs firstTextMs fallback'),
+    session, ...fields(t, 'version strategy startedAt turn elapsedMs collectWaitMs workerLeadOverlapMs firstTextMs fallback'),
     routing: {
       ...fields(r, 'mode autoRoute parallel adaptive steps entry primary sameEndpoint buffered savedChars compactedRows'),
       workers: r.workers?.filter((w: unknown) => typeof w === 'string'),
@@ -21,7 +21,7 @@ function project(t: any, session: string) {
     },
     modelCalls: (t.modelCalls ?? []).map((m: any) => fields(m, 'model count requestMs averageRate estimated')),
     attempts: t.attempts.map((a: any) => ({
-      ...fields(a, 'phase requestedModel responseModel startedAt elapsedMs firstReasoningMs firstTextMs error retryAfter'),
+      ...fields(a, 'phase step thinking requestedModel responseModel startedAt elapsedMs firstReasoningMs firstTextMs error retryAfter'),
       usage: usage(a),
     })),
     workers: (t.workers ?? []).map((w: any) => ({

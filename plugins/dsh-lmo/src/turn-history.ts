@@ -9,7 +9,9 @@ import type { ReportAudit } from './report-quality.ts'
 import type { ModelCallCount, ModelUsage } from './model-activity.ts'
 
 export type ModelAttempt = {
-  phase: 'direct' | 'primary' | 'after-collect' | 'report-prep' | 'report-hedge' | 'after-report' | 'report-recovery' | 'report-repair' | 'final-resume'
+  phase: 'read-route' | 'read-failover' | 'read-hedge' | 'direct' | 'primary' | 'after-collect' | 'report-prep' | 'report-hedge' | 'after-report' | 'report-recovery' | 'report-repair' | 'final-resume'
+  step?: string
+  thinking?: boolean
   requestedModel: string
   responseModel?: string
   startedAt: number
@@ -23,6 +25,8 @@ export type ModelAttempt = {
 }
 
 export type TurnTrace = Turn & {
+  strategy?: string
+  force?: boolean
   off?: boolean
   preview?: boolean
   routing?: Routing
@@ -46,7 +50,7 @@ export function overlap(attempts: ModelAttempt[], workers: ReturnType<Tasks['tim
   for (const w of workers) {
     if (w.startedAt == null || w.finishedAt == null) continue
     for (const [start, end] of w.spans ?? [[w.startedAt, w.finishedAt]]) for (const a of attempts) {
-      if (!['primary', 'after-collect', 'final-resume'].includes(a.phase)) continue
+      if (!['primary', 'read-route', 'read-failover', 'read-hedge', 'after-collect', 'final-resume'].includes(a.phase)) continue
       const lo = Math.max(a.startedAt, start)
       const hi = Math.min(a.startedAt + a.elapsedMs, end)
       if (hi > lo) intervals.push([lo, hi])
@@ -75,7 +79,7 @@ export class TurnHistory {
     const firstText = trace.attempts.filter(row => row.firstTextMs !== undefined && row.error !== 'LMO_REPORT_REPLACED')
       .map(row => row.startedAt + row.firstTextMs!)
     const timing = tasks.timing(trace.session, trace.turn)
-    const data = { version: manifest.version, startedAt: trace.startedAt, routing: trace.routing,
+    const data = { version: manifest.version, strategy: trace.strategy, startedAt: trace.startedAt, routing: trace.routing,
       collectWaitMs: trace.collectWaitMs ?? 0, workerLeadOverlapMs: overlap(trace.attempts, timing.workers ?? []),
       turn: trace.turn, fallback: trace.fallback, reportOutcome: trace.reportOutcome, attempts: trace.attempts.slice(),
       elapsedMs: Date.now() - trace.startedAt,

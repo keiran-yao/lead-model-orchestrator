@@ -20,7 +20,7 @@ export class Scheduling {
   observe(sample: Observation, now = Date.now()) {
     if (!sample || !Number.isFinite(sample.at) || sample.at > now || now - sample.at >= learningWindowMs) return
     const { gateway, route, kind, at, outcome, elapsedMs, retryAfter } = sample
-    if (outcome === 'ok' && kind !== 'lead' && Number.isFinite(elapsedMs) && elapsedMs >= 0) {
+    if (outcome === 'ok' && Number.isFinite(elapsedMs) && elapsedMs >= 0) {
       const key = `${route}:${kind}`
       const old = this.speeds.get(key)
       const retained = old && at - old.at < (kind === 'direct' ? directWindowMs : learningWindowMs) ? old : undefined
@@ -47,7 +47,7 @@ export class Scheduling {
     return { cap: Math.min(configured, 1 + Math.floor(state.successes / recoverySuccesses)), until: state.until }
   }
 
-  speed(route: string, kind: 'analysis' | 'code' | 'direct', now: number) {
+  speed(route: string, kind: Observation['kind'], now: number) {
     const state = this.speeds.get(`${route}:${kind}`)
     return state && state.count >= 3 && now - state.at < (kind === 'direct' ? directWindowMs : learningWindowMs) ? state.elapsedMs : undefined
   }

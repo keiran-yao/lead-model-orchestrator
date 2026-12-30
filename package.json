@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-lmo",
-  "version": "1.4.4",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
-  "description": "DeepSeek Harness plugin for lead-worker model orchestration, source evidence, isolated code patches, and live model activity.",
+  "description": "Language Model Orchestrator for DeepSeek Harness. Adaptive routing, source evidence and isolated patches.",
   "license": "MIT",
   "author": "yaoqinran",
   "repository": { "type": "git", "url": "git+https://github.com/yaoqinran/lead-model-orchestrator.git" },

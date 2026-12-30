@@ -6,13 +6,33 @@ export const MODEL_LABEL = `LMO-${manifest.version.split('.').slice(0, 2).join('
 export const ENDPOINT_LIMIT = 8
 export const PROTOCOL = 'openai-completions'
 
-export type Model = { id: string; endpoint: string; contextWindow: number }
-export type Endpoint = { id: string; name: string; baseURL: string; protocol: typeof PROTOCOL; provider?: string }
+export const CAPABILITIES = ['read', 'analysis', 'code'] as const
+export type Capability = typeof CAPABILITIES[number]
+export type Strategy = 'classic' | 'adaptive' | 'resilient' | 'advanced'
+export const ROUTING_DEFAULTS = { strategy: 'classic', prefillLimit: 64_000, deadlineMs: 900_000,
+  baselineTokens: 0, baselineRequests: 0 } as const
+export type Model = { id: string; endpoint: string; contextWindow: number; capabilities?: Capability[] }
+export type Endpoint = { id: string; name: string; baseURL: string; protocol: typeof PROTOCOL; provider?: string
+  gatewayGroup?: string; computeGroup?: string; independent?: boolean; cancelSafe?: boolean; serverLimitMs?: number }
 export const CODE_TIMEOUT_MINUTES = 15
 export const PRIMARY_MAX_TOKENS = 16_384
 export type Mode = 'balanced' | 'proactive' | 'conservative' | 'primary'
 export type Pool = { mode: Mode; endpoints: Endpoint[]; primary: Model; workers: Model[]; parallel: number; adaptive: boolean; autoRoute: boolean
-  codeTimeoutMinutes: number; primaryMaxTokens: number }
+  codeTimeoutMinutes: number; primaryMaxTokens: number; strategy?: Strategy; prefillLimit?: number; deadlineMs?: number
+  baselineTokens?: number; baselineRequests?: number }
+
+function integer(value: unknown, name: string, min: number, max: number) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`Invalid ${name}. Use ${min} to ${max}.`)
+  }
+  return value
+}
+
+function group(value: unknown) {
+  const name = bounded(value, 64, 'resource group').toLowerCase()
+  if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) throw new Error('Invalid resource group')
+  return name
+}
 
 export function asObject(input: unknown): Record<string, unknown> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Expected an object')
@@ -48,14 +68,32 @@ export function parsePool(input: unknown): Pool {
   const endpoints = value.endpoints.map(row => {
     const entry = asObject(row)
     if (entry.protocol !== PROTOCOL) throw new Error('Select OpenAI Chat Completions')
+    for (const field of ['independent', 'cancelSafe']) {
+      if (entry[field] !== undefined && typeof entry[field] !== 'boolean') throw new Error(`Invalid ${field}`)
+    }
     return {
       id: endpointId(entry.id), name: bounded(entry.name, 80, 'endpoint name'),
       baseURL: apiBase(entry.baseURL), protocol: PROTOCOL,
       ...(entry.provider === undefined ? {} : { provider: bounded(entry.provider, 100, 'provider') }),
+      ...(entry.gatewayGroup === undefined ? {} : { gatewayGroup: group(entry.gatewayGroup) }),
+      ...(entry.computeGroup === undefined ? {} : { computeGroup: group(entry.computeGroup) }),
+      ...(entry.independent === undefined ? {} : { independent: entry.independent }),
+      ...(entry.cancelSafe === undefined ? {} : { cancelSafe: entry.cancelSafe }),
+      ...(entry.serverLimitMs === undefined ? {} : { serverLimitMs: integer(entry.serverLimitMs, 'serverLimitMs', 1000, 86_400_000) }),
     } as Endpoint
   })
   const endpointIds = new Set(endpoints.map(entry => entry.id))
   if (endpointIds.size !== endpoints.length) throw new Error('Duplicate endpoint ID')
+  for (const endpoint of endpoints) {
+    if (endpoint.independent && endpoints.some(other => !other.independent &&
+      new URL(other.baseURL).origin === new URL(endpoint.baseURL).origin)) {
+      throw new Error('Independent and shared APIs cannot use the same origin')
+    }
+  }
+  for (const endpoint of endpoints) {
+    if (endpoints.some(other => new URL(other.baseURL).origin === new URL(endpoint.baseURL).origin
+        && other.gatewayGroup !== endpoint.gatewayGroup)) throw new Error('Same origin requires a single gateway group')
+  }
   const model = (raw: unknown): Model => {
     const entry = asObject(raw)
     const endpoint = endpointId(entry.endpoint)
@@ -64,7 +102,11 @@ export function parsePool(input: unknown): Pool {
     if (typeof contextWindow !== 'number' || !Number.isSafeInteger(contextWindow) || contextWindow < 4096) {
       throw new Error('Invalid model context window')
     }
-    return { endpoint, id: bounded(entry.id, 200, 'model ID'), contextWindow }
+    const caps = entry.capabilities
+    if (caps !== undefined && (!Array.isArray(caps) || caps.some(cap => !CAPABILITIES.includes(cap)) ||
+      new Set(caps).size !== caps.length)) throw new Error('Invalid model capabilities')
+    return { endpoint, id: bounded(entry.id, 200, 'model ID'), contextWindow,
+      ...(caps === undefined ? {} : { capabilities: [...caps as Capability[]] }) }
   }
   if (!Array.isArray(value.workers) || !value.workers.length || value.workers.length > 16) {
     throw new Error('Select one primary and at least one secondary model')
@@ -93,7 +135,14 @@ export function parsePool(input: unknown): Pool {
   if (typeof primaryMaxTokens !== 'number' || !Number.isInteger(primaryMaxTokens) || primaryMaxTokens < 1024 || primaryMaxTokens > 32_768) {
     throw new Error('Invalid primary output token limit. Use 1024 to 32768.')
   }
-  return { mode, endpoints, primary, workers, parallel, adaptive, autoRoute, codeTimeoutMinutes, primaryMaxTokens }
+  const policy = { ...ROUTING_DEFAULTS, ...value }
+  const strategy = policy.strategy
+  if (!['classic', 'adaptive', 'resilient', 'advanced'].includes(strategy)) throw new Error('Invalid routing strategy')
+  return { mode, endpoints, primary, workers, parallel, adaptive, autoRoute, codeTimeoutMinutes, primaryMaxTokens,
+    strategy, prefillLimit: integer(policy.prefillLimit, 'prefillLimit', 1, 100_000_000),
+    deadlineMs: integer(policy.deadlineMs, 'deadlineMs', 1, 86_400_000),
+    baselineTokens: integer(policy.baselineTokens, 'baselineTokens', 0, 1_000_000_000),
+    baselineRequests: integer(policy.baselineRequests, 'baselineRequests', 0, 1_000_000) }
 }
 
 export function importableProvider(id: string, displayName: string, value: unknown) {

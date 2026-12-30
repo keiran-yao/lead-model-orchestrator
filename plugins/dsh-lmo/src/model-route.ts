@@ -1,3 +1,7 @@
+import { classifyRead, readSnapshot, thinkingFor, type ReadStep } from './step-policy.ts'
+import { ExtraAttempts, guardedRead, routed, separate } from './read-safety.ts'
+import { prefillCost } from './router.ts'
+import type { Model } from './config.ts'
 import { assist } from './engineering.ts'
 import { MODEL, MODEL_LABEL, ROUTE, type Pool } from './config.ts'
 import { Gateway, GatewayError, progressBudget, modelIdFrom, usageFrom, type WireCall, type WireMessage } from './gateway.ts'
@@ -47,16 +51,17 @@ export function harnessMessages(messages: readonly any[], system?: string, conte
 
 export class LeadRoute extends LlmAdapter {
   private hedgeActive = false
+  private readonly extra: ExtraAttempts
 
   constructor(private readonly pool: () => Pool | undefined, private readonly gateway: Gateway,
     private readonly tasks: Tasks, private readonly turnFor: (session: string, signal: AbortSignal) => TurnTrace | undefined,
     private readonly sessionOf: (options: any) => string | undefined =
       options => typeof options?.sessionId === 'string' ? options.sessionId : undefined,
-    private readonly activity = new ModelActivity()) { super() }
+    private readonly activity = new ModelActivity(), directory?: string) { super(); this.extra = new ExtraAttempts(directory) }
 
   providerInfo() { return { id: ROUTE, name: MODEL_LABEL } }
   providerRetryPolicy() {
-    return resolveRetryPolicy({ mode: 'normal', maxRetries: 2,
+    return resolveRetryPolicy({ mode: 'normal', maxRetries: routed(this.pool()) ? 0 : 2,
       retryableCodes }, 'LMO')
   }
   async listModels() { return this.pool() ? [{ provider: ROUTE, id: MODEL, name: MODEL_LABEL, inputModalities: ['text'] }] : [] }
@@ -81,6 +86,16 @@ export class LeadRoute extends LlmAdapter {
   private async *send(pool: Pool, options: any) {
     const session = options.purpose === undefined ? this.sessionOf(options) : undefined
     const trace = session ? this.turnFor(session, options.signal) : undefined
+    if (routed(pool)) {
+      const left = (pool.deadlineMs ?? 900_000) - (trace ? Math.max(0, Date.now() - trace.startedAt) : 0)
+      if (left <= 0) throw new LlmError('Task deadline reached', 'LMO_DEADLINE')
+      const deadline = AbortSignal.timeout(Math.ceil(left))
+      const signal = options.signal ? AbortSignal.any([deadline, options.signal]) : deadline
+      if (trace) this.extra.begin(pool, trace)
+      // Do not stack the legacy direct/report retry loops on the shared budget.
+      yield* this.sendPrimary(pool, { ...options, signal }, trace)
+      return
+    }
     const report = trace?.report
     if (trace) trace.report = undefined
     if (trace && (trace.reportJob || pool.autoRoute && report)) {
@@ -360,7 +375,6 @@ export class LeadRoute extends LlmAdapter {
     const deadline = job?.deadline ?? Infinity
     const remaining = deadline - performance.now()
     if (remaining <= 0) throw new LlmError(reportTimeoutMessage, reportTimeoutCode)
-    const endpoint = pool.endpoints.find(entry => entry.id === pool.primary.endpoint)!
     const context = new Set<WireMessage>()
     const messages = harnessMessages(options.messages, options.system, context)
     if (trace && !job && continuationIndex === undefined) {
@@ -389,14 +403,77 @@ export class LeadRoute extends LlmAdapter {
       ...(tools?.length ? { tools } : {}), ...(continuationIndex !== undefined ? { tool_choice: 'none' } : {}), ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
       ...(options.stop?.length ? { stop: options.stop } : {}),
     }
+    const snapshot = routed(pool) ? readSnapshot(messages, tools) : undefined
+    if (!routed(pool) || !trace || trace.off || trace.preview || trace.force || !pool.autoRoute
+      || pool.mode === 'primary' || job || continuationIndex !== undefined || !snapshot) {
+      yield* this.attempt(pool, options, payload, remaining, trace, job, continuationIndex)
+      return
+    }
+    // Preserve a final review window for ongoing tool workflows.
+    const total = pool.deadlineMs ?? 900_000
+    const reserve = tools?.length ? Math.min(30_000, Math.floor(total * 0.2)) : 0
+    const left = () => total - reserve - Math.max(0, Date.now() - trace.startedAt)
+    const step = classifyRead(snapshot)
+    if (step === 'review') {
+      yield* this.attempt(pool, options, payload, remaining, trace, undefined, undefined, undefined, step)
+      return
+    }
+    const preferWorker = step === 'tool-field' || step === 'tool-analysis'
+      || (!tools?.length && (step === 'extract' || step === 'analysis'))
+    const selected = this.gateway.select(pool, { ...payload, preferWorker, remainingMs: left() }, 'read')
+    const endpoint = (model: Model) => pool.endpoints.find(e => e.id === model.endpoint)!
+    const branch = (model: Model, phase: ModelAttempt['phase']) => (signal: AbortSignal) => {
+      const worker = model !== pool.primary
+      const thinking = worker ? thinkingFor(model.id, step) : undefined
+      const body = { ...payload, model: model.id, messages: worker ? snapshot : messages,
+        ...(thinking === undefined ? {} : { chat_template_kwargs: { enable_thinking: thinking } }) }
+      return this.attempt({ ...pool, primary: model }, { ...options, signal }, body,
+        remaining, trace, undefined, undefined, phase, step)
+    }
+    const first = branch(selected, 'read-route')
+    if (tools?.length) {
+      // Do not expose partial tool arguments from a substitute model.
+      const chunks = await Array.fromAsync(first(options.signal))
+      for (const chunk of chunks) { options.signal.throwIfAborted(); yield chunk }
+      return
+    }
+    if (pool.strategy === 'adaptive' || !pool.baselineRequests || !pool.baselineTokens) {
+      yield* first(options.signal)
+      return
+    }
+    const cost = prefillCost(payload) + payload.max_tokens
+    const backup = pool.workers.find(m => m.capabilities?.includes('read') && m.contextWindow >= cost
+      && separate(endpoint(selected), endpoint(m)))
+    if (!backup) { yield* first(options.signal); return }
+    const budgetAtStart = left()
+    const delay = this.gateway.router.hedgeDelay(pool, selected, backup, payload, budgetAtStart)
+    yield* guardedRead(options.signal, first, (error: any) => {
+      // Only an explicit refusal or a trusted server hard bound permits serial retry.
+      if (!['RATE_LIMIT', 'LMO_SERVER_LIMIT'].includes(error.code) || left() <= 1000 || !this.extra.reserve(trace, cost)) return
+      return branch(backup, 'read-failover')
+    }, delay === undefined ? undefined : { delay, open: () => {
+      if (left() <= 1000 || !this.gateway.router.canHedge(pool, selected, backup, payload, budgetAtStart)
+        || !this.extra.reserve(trace, cost)) return
+      return branch(backup, 'read-hedge')
+    } })
+  }
+
+  private async *attempt(pool: Pool, options: any, payload: any, remaining: number, trace?: TurnTrace,
+    job?: ReportJob, continuationIndex?: number, routePhase?: ModelAttempt['phase'], step?: ReadStep): AsyncGenerator<any> {
+    const endpoint = pool.endpoints.find(entry => entry.id === pool.primary.endpoint)!
+    let terminal = false
     const bodyWait = job ? new AbortController() : undefined
     const waitSignal = bodyWait && options.signal ? AbortSignal.any([options.signal, bodyWait.signal]) : bodyWait?.signal
-    const budget = progressBudget(waitSignal ?? options.signal)
+    const serverStop = new AbortController()
+    let serverTimer: ReturnType<typeof setTimeout> | undefined
+    const parent = waitSignal ?? options.signal
+    const budget = progressBudget(routePhase && endpoint.serverLimitMs
+      ? AbortSignal.any([serverStop.signal, parent]) : parent)
     const bodyTimer = bodyWait && setTimeout(() => bodyWait.abort(), Math.min(remaining, REPORT_BODY_ATTEMPT_MS))
     let opening = ''
     let stop = 'stop'
     let usage
-    const phase = continuationIndex !== undefined ? 'final-resume' : job?.draft ? 'after-report' : trace?.collected ? 'after-collect' : 'primary'
+    const phase = routePhase ?? (continuationIndex !== undefined ? 'final-resume' : job?.draft ? 'after-report' : trace?.collected ? 'after-collect' : 'primary')
     const startedAt = Date.now()
     const session = trace?.session ?? (options.purpose === undefined ? this.sessionOf(options) : undefined)
     const running = this.activity.begin(session, 'lead', pool.primary.id)
@@ -409,24 +486,32 @@ export class LeadRoute extends LlmAdapter {
       if (recorded) return
       recorded = true
       clearTimeout(bodyTimer)
+      clearTimeout(serverTimer)
       budget.close()
       const measuredUsage = running.end()
-      trace?.attempts.push({ phase, requestedModel: pool.primary.id, responseModel, firstReasoningMs, firstTextMs, startedAt,
+      trace?.attempts.push({ phase, step, thinking: payload.chat_template_kwargs?.enable_thinking, requestedModel: pool.primary.id, responseModel, firstReasoningMs, firstTextMs, startedAt,
         elapsedMs: Date.now() - startedAt, usage: measuredUsage,
         error: errorCode ?? (options.signal?.aborted ? 'CANCELLED' : undefined), failureDetail })
     }
     const blocks = new Map<string, { index: number; type: string; text: string; id?: string; name?: string }>()
     try {
-      for await (const packet of this.gateway.stream(endpoint, payload, budget.signal, undefined, running.dispatched)) {
+      const dispatched = () => {
+        running.dispatched()
+        if (routePhase && endpoint.serverLimitMs) {
+          serverTimer = setTimeout(() => serverStop.abort(new DOMException('Server deadline', 'TimeoutError')),
+            endpoint.serverLimitMs + 1000)
+        }
+      }
+      for await (const packet of this.gateway.stream(endpoint, payload, budget.signal, undefined, dispatched, routePhase ? 'read' : undefined)) {
         budget.progress()
         running.observe(packet)
         responseModel = modelIdFrom(packet.model) ?? responseModel
         usage = usageFrom(packet.usage) ?? usage
         const choice = packet.choices?.[0]
         if (!choice) continue
-        if (choice.finish_reason) stop = choice.finish_reason
+        if (choice.finish_reason) { stop = choice.finish_reason; terminal = true }
         const delta = choice.delta ?? {}
-        if ((job || continuationIndex !== undefined) && (delta.tool_calls?.length || delta.function_call || choice.finish_reason === 'tool_calls')) {
+        if ((job || continuationIndex !== undefined || (routePhase && !payload.tools?.length)) && (delta.tool_calls?.length || delta.function_call || choice.finish_reason === 'tool_calls')) {
           throw new GatewayError('UNEXPECTED_TOOL')
         }
         for (const [kind, value] of [['reasoning', delta.reasoning_content ?? delta.reasoning], ['text', delta.content]]) {
@@ -452,6 +537,9 @@ export class LeadRoute extends LlmAdapter {
           yield { type: kind === 'text' ? 'text-delta' : 'reasoning-delta', index: block.index, text }
         }
         for (const call of delta.tool_calls ?? []) {
+          if (routePhase && call.function?.name && !payload.tools?.some((t: any) => t.function.name === call.function.name)) {
+            throw new GatewayError('UNEXPECTED_TOOL')
+          }
           const key = `tool-${call.index}`
           let block = blocks.get(key)
           if (!block) {
@@ -467,7 +555,20 @@ export class LeadRoute extends LlmAdapter {
             ...(call.function?.name === undefined ? {} : { name: call.function.name }) }
         }
       }
-      if ((job || continuationIndex !== undefined) && firstTextMs === undefined) throw new GatewayError('TRANSPORT')
+      if (routePhase) {
+        const calls = [...blocks.values()].filter(b => b.type === 'tool-call')
+        if ((stop === 'tool_calls') !== !!calls.length || new Set(calls.map(b => b.id)).size !== calls.length) {
+          throw new GatewayError('BAD_OUTPUT')
+        }
+        for (const call of calls) {
+          let args
+          try { args = JSON.parse(call.text || '{}') } catch { throw new GatewayError('BAD_OUTPUT') }
+          if (!args || typeof args !== 'object' || Array.isArray(args)) throw new GatewayError('BAD_OUTPUT')
+        }
+        if (!calls.length && firstTextMs === undefined) throw new GatewayError('BAD_OUTPUT')
+      }
+      if (routePhase && (!terminal || !['stop', 'tool_calls'].includes(stop))) throw new GatewayError('BAD_OUTPUT')
+      if ((job || continuationIndex !== undefined || (routePhase && !payload.tools?.length)) && firstTextMs === undefined) throw new GatewayError('TRANSPORT')
       for (const block of blocks.values()) {
         if (block.type === 'tool-call' && !block.name) throw new GatewayError('BAD_OUTPUT')
         yield { type: 'block-end', index: block.index, block: block.type === 'tool-call'
@@ -490,8 +591,10 @@ export class LeadRoute extends LlmAdapter {
         errorCode = reportTimeoutCode
         throw new LlmError(reportTimeoutMessage, errorCode)
       }
-      const cause = budget.timedOut() ? 'TIMEOUT' : error instanceof GatewayError ? error.code : 'TRANSPORT'
+      const cause = serverStop.signal.aborted ? 'LMO_SERVER_LIMIT'
+        : budget.timedOut() ? 'TIMEOUT' : error instanceof GatewayError ? error.code : 'TRANSPORT'
       errorCode = cause
+      if (serverStop.signal.aborted) throw new LlmError('Configured server hard limit elapsed', cause)
       failureDetail = error instanceof GatewayError ? error.detail : undefined
       if (continuationIndex !== undefined) {
         throw new LlmError(`LMO answer continuation interrupted (${cause})`, 'LMO_STREAM_INTERRUPTED')
@@ -499,7 +602,7 @@ export class LeadRoute extends LlmAdapter {
       const reasoningOnly = blocks.size === 1 && blocks.has('reasoning')
       const retryable = retryableCodes.includes(cause)
       const partial = blocks.get('text')?.text
-      const canResume = !job && continuationIndex === undefined && trace?.collected
+      const canResume = !routed(pool) && !job && continuationIndex === undefined && trace?.collected
         && partial?.trim() && [...blocks.values()].every(block => block.type !== 'tool-call')
         && ['TRANSPORT', 'TIMEOUT'].includes(cause)
       if (canResume) {

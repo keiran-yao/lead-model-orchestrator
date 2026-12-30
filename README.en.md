@@ -1,10 +1,14 @@
-# LMO
+# LMO · Language Model Orchestrator
 
 [简体中文](README.md) | [English](README.en.md)
 
-LMO runs locally on Windows. DeepSeek plans and reviews the final result, while Qwen handles independent subtasks that can be checked. The standalone CLI and MCP integrations for Codex, Claude Code, and Gemini CLI share the same task contracts and SQLite state.
+LMO orchestrates engineering agents on Windows. The DeepSeek Harness plugin supports a lead model, qualified workers and optional independent inference nodes. The Python CLI and MCP service retain their existing execution model.
 
-LMO provides a DeepSeek Harness plugin for lead-worker model collaboration, source evidence extraction, isolated code patches, and live model activity. It also includes a standalone Python CLI and MCP server. Licensed under [MIT](LICENSE).
+## 1.5.0 preview
+
+Choose **LMO-1.5**. Existing profiles use Classic by default. Start with Adaptive and explicitly qualify a worker for read-only steps. Resilient and Advanced require calibrated budgets for extra attempts. [Plugin guide](plugins/dsh-lmo/README.en.md) · [Implementation and validation](docs/LMO-1.5.0.md)
+
+Build the review package with Node 24 via `npm ci` and `npm run package --prefix plugins/dsh-lmo`. The archive is written to `.lmo/dsh-lmo-1.5.0.tgz`.
 
 ## 1.4.4 release
 
