@@ -23,7 +23,7 @@ const loader = registerHooks({
 const { LeadRoute } = await import('../src/model-route.ts')
 loader.deregister()
 
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Router, prefillCost } from '../src/router.ts'
@@ -40,7 +40,9 @@ const signal = new AbortController().signal
 const pool = parsePool({ ...base, strategy: 'adaptive' })
 const payload = { messages: [], model: 'lead', max_tokens: 100 }
 async function temp(t: any) {
-  const dir = await mkdtemp(join(tmpdir(), 'lmo-test-'))
+  // Windows runners may expose an 8.3 TEMP alias. Production workspace roots
+  // are canonicalized before safePath checks existing files.
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'lmo-test-')))
   t.after(() => rm(dir, { recursive: true, force: true }))
   return dir
 }
