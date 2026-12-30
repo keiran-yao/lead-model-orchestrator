@@ -10,7 +10,7 @@ export class GatewayError extends Error {
   get retryable() { return ['RATE_LIMIT', 'UPSTREAM', 'TRANSPORT', 'TIMEOUT', 'OUTPUT_TRUNCATED', 'OUTPUT_FORMAT'].includes(this.code) }
 }
 
-type Payload = { model?: string; messages?: unknown[]; tools?: unknown[]; max_tokens?: number; remainingMs?: number }
+type Payload = { preferWorker?: boolean; model?: string; messages?: unknown[]; tools?: unknown[]; max_tokens?: number; remainingMs?: number }
 
 // A deliberately conservative cost proxy when an endpoint does not expose its tokenizer.
 export function prefillCost(input: object) {
@@ -147,17 +147,24 @@ export class Router {
         const onTime = enough ? route.samples.filter(s => !s.failed && s.elapsed <= remaining).length / n : 0
         const p90 = enough ? quantile(route.samples.map(s => s.failed ? Infinity : s.elapsed), 0.9) : Infinity
         const failed = route.samples.at(-1)?.failed && this.now() - route.samples.at(-1)!.at < 30_000
-        return { model, blocked, degraded, failed: !!failed, enough, p90, onTime }
+        const last = route.samples.at(-1)
+        const stalled = !!last && (last.first >= 5000 || last.elapsed >= 15000) && this.now() - last.at < 30_000
+        return { model, blocked, degraded, failed: !!failed, stalled, enough, p90, onTime }
       })
     if (!choices.length) throw new GatewayError('NO_ELIGIBLE_MODEL')
+    // Prefer qualified workers for bounded reads even before a bucket has
+    // enough samples. Availability, recent failures and measured speed win.
+    if (primary && payload.preferWorker) choices.sort((a, b) =>
+      Number(same(a.model, anchor)) - Number(same(b.model, anchor)))
     // One single-send sample per 50 decisions prevents permanent cold-start lock-in.
     const explore = ++this.decisions % 50 === 0 && !payload.tools?.length && remaining > 30_000
-      ? choices.find(c => !same(c.model, anchor) && !c.enough && !c.blocked && !c.degraded && !c.failed)
+      ? choices.find(c => !same(c.model, choices[0].model) && !c.enough && !c.blocked && !c.degraded && !c.failed && !c.stalled)
       : undefined
     const best = explore ?? choices.reduce((a, b) => {
       if (a.blocked !== b.blocked) return a.blocked ? b : a
       if (a.degraded !== b.degraded) return a.degraded ? b : a
       if (a.failed !== b.failed) return a.failed ? b : a
+      if (a.stalled !== b.stalled) return a.stalled ? b : a
       if (!a.enough || !b.enough) return a
       if (b.onTime >= a.onTime + 0.05 || (b.onTime >= a.onTime && b.p90 + 2000 < a.p90 && b.p90 < 0.85 * a.p90)) return b
       return a

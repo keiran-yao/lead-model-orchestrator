@@ -10,6 +10,8 @@ import type { ModelCallCount, ModelUsage } from './model-activity.ts'
 
 export type ModelAttempt = {
   phase: 'read-route' | 'read-failover' | 'read-hedge' | 'direct' | 'primary' | 'after-collect' | 'report-prep' | 'report-hedge' | 'after-report' | 'report-recovery' | 'report-repair' | 'final-resume'
+  step?: string
+  thinking?: boolean
   requestedModel: string
   responseModel?: string
   startedAt: number

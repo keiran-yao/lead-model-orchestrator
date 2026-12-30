@@ -1,4 +1,5 @@
-import { ExtraAttempts, guardedRead, portable, routed, separate } from './read-safety.ts'
+import { classifyRead, readSnapshot, thinkingFor, type ReadStep } from './step-policy.ts'
+import { ExtraAttempts, guardedRead, routed, separate } from './read-safety.ts'
 import { prefillCost } from './router.ts'
 import type { Model } from './config.ts'
 import { assist } from './engineering.ts'
@@ -402,8 +403,9 @@ export class LeadRoute extends LlmAdapter {
       ...(tools?.length ? { tools } : {}), ...(continuationIndex !== undefined ? { tool_choice: 'none' } : {}), ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
       ...(options.stop?.length ? { stop: options.stop } : {}),
     }
+    const snapshot = routed(pool) ? readSnapshot(messages, tools) : undefined
     if (!routed(pool) || !trace || trace.off || trace.preview || trace.force || !pool.autoRoute
-      || pool.mode === 'primary' || job || continuationIndex !== undefined || !portable(messages, tools)) {
+      || pool.mode === 'primary' || job || continuationIndex !== undefined || !snapshot) {
       yield* this.attempt(pool, options, payload, remaining, trace, job, continuationIndex)
       return
     }
@@ -411,11 +413,23 @@ export class LeadRoute extends LlmAdapter {
     const total = pool.deadlineMs ?? 900_000
     const reserve = tools?.length ? Math.min(30_000, Math.floor(total * 0.2)) : 0
     const left = () => total - reserve - Math.max(0, Date.now() - trace.startedAt)
-    const selected = this.gateway.select(pool, { ...payload, remainingMs: left() }, 'read')
+    const step = classifyRead(snapshot)
+    if (step === 'review') {
+      yield* this.attempt(pool, options, payload, remaining, trace, undefined, undefined, undefined, step)
+      return
+    }
+    const preferWorker = step === 'tool-field' || step === 'tool-analysis'
+      || (!tools?.length && (step === 'extract' || step === 'analysis'))
+    const selected = this.gateway.select(pool, { ...payload, preferWorker, remainingMs: left() }, 'read')
     const endpoint = (model: Model) => pool.endpoints.find(e => e.id === model.endpoint)!
-    const branch = (model: Model, phase: ModelAttempt['phase']) => (signal: AbortSignal) =>
-      this.attempt({ ...pool, primary: model }, { ...options, signal }, { ...payload, model: model.id },
-        remaining, trace, undefined, undefined, phase)
+    const branch = (model: Model, phase: ModelAttempt['phase']) => (signal: AbortSignal) => {
+      const worker = model !== pool.primary
+      const thinking = worker ? thinkingFor(model.id, step) : undefined
+      const body = { ...payload, model: model.id, messages: worker ? snapshot : messages,
+        ...(thinking === undefined ? {} : { chat_template_kwargs: { enable_thinking: thinking } }) }
+      return this.attempt({ ...pool, primary: model }, { ...options, signal }, body,
+        remaining, trace, undefined, undefined, phase, step)
+    }
     const first = branch(selected, 'read-route')
     if (tools?.length) {
       // Do not expose partial tool arguments from a substitute model.
@@ -445,7 +459,7 @@ export class LeadRoute extends LlmAdapter {
   }
 
   private async *attempt(pool: Pool, options: any, payload: any, remaining: number, trace?: TurnTrace,
-    job?: ReportJob, continuationIndex?: number, routePhase?: ModelAttempt['phase']): AsyncGenerator<any> {
+    job?: ReportJob, continuationIndex?: number, routePhase?: ModelAttempt['phase'], step?: ReadStep): AsyncGenerator<any> {
     const endpoint = pool.endpoints.find(entry => entry.id === pool.primary.endpoint)!
     let terminal = false
     const bodyWait = job ? new AbortController() : undefined
@@ -475,7 +489,7 @@ export class LeadRoute extends LlmAdapter {
       clearTimeout(serverTimer)
       budget.close()
       const measuredUsage = running.end()
-      trace?.attempts.push({ phase, requestedModel: pool.primary.id, responseModel, firstReasoningMs, firstTextMs, startedAt,
+      trace?.attempts.push({ phase, step, thinking: payload.chat_template_kwargs?.enable_thinking, requestedModel: pool.primary.id, responseModel, firstReasoningMs, firstTextMs, startedAt,
         elapsedMs: Date.now() - startedAt, usage: measuredUsage,
         error: errorCode ?? (options.signal?.aborted ? 'CANCELLED' : undefined), failureDetail })
     }

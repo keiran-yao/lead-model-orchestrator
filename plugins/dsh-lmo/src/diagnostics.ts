@@ -21,7 +21,7 @@ function project(t: any, session: string) {
     },
     modelCalls: (t.modelCalls ?? []).map((m: any) => fields(m, 'model count requestMs averageRate estimated')),
     attempts: t.attempts.map((a: any) => ({
-      ...fields(a, 'phase requestedModel responseModel startedAt elapsedMs firstReasoningMs firstTextMs error retryAfter'),
+      ...fields(a, 'phase step thinking requestedModel responseModel startedAt elapsedMs firstReasoningMs firstTextMs error retryAfter'),
       usage: usage(a),
     })),
     workers: (t.workers ?? []).map((w: any) => ({

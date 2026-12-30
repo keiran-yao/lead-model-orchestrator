@@ -8,6 +8,7 @@ import { evidenceMaterial, evidencePrompt, parseEvidence, readEvidenceSources } 
 import { type Endpoint, type Model, type Pool } from './config.ts'
 import type { WorkerCompletion } from './metering.ts'
 import { identity, Scheduling, type Observation, type Outcome } from './scheduling.ts'
+import { classifyRead, thinkingFor } from './step-policy.ts'
 import type { ModelAttempt } from './turn-history.ts'
 
 export type Job = { kind: 'analysis' | 'code' | 'evidence'; objective: string; input?: string; paths?: string[]; root?: string }
@@ -53,7 +54,7 @@ export class Tasks {
 
   constructor(private readonly gateway: Gateway, private readonly store?: string,
     private readonly complete: WorkerCompletion = (_session, endpoint, model, messages, signal, options) =>
-      gateway.complete(endpoint, model.id, messages, signal, { ...options, thinking: false })) {}
+      gateway.complete(endpoint, model.id, messages, signal, options)) {}
 
   async restore() {
     if (!this.store) return
@@ -399,6 +400,10 @@ export class Tasks {
       }
     }
     const endpoint = endpointOf(worker, entry.pool)
+    const step = entry.job.kind === 'analysis'
+      ? classifyRead([{ role: 'user', content: entry.job.objective }]) : 'analysis'
+    const thinking = entry.pool.strategy && entry.pool.strategy !== 'classic'
+      ? thinkingFor(worker.id, step) : false
     this.inFlight.set(entry.id, gateway + ':' + route)
     entry.model = worker.id
     entry.attempt++
@@ -416,7 +421,7 @@ export class Tasks {
           const result = await codeAgent(workspace, entry.job.paths!, entry.job.objective, signal,
             async (messages, tools, innerSignal) => {
               const response = await this.complete(entry.session, endpoint, worker, messages, innerSignal,
-                { tools, maxTokens: entry.error === 'OUTPUT_TRUNCATED' ? 6144 : 4096, onProgress: () => progress('model') })
+                { tools, thinking, maxTokens: entry.error === 'OUTPUT_TRUNCATED' ? 6144 : 4096, onProgress: () => progress('model') })
               entry.model = response.responseModel ?? entry.model
               this.addUsage(entry, response.usage)
               progress('model', true)
@@ -459,7 +464,7 @@ export class Tasks {
         progress('preparing', true)
         const response = await this.complete(entry.session, endpoint, worker,
           evidencePrompt(entry.job.objective, material.text), signal,
-          { maxTokens: 2048, onProgress: () => progress('model') })
+          { thinking, maxTokens: 2048, onProgress: () => progress('model') })
         this.addUsage(entry, response.usage)
         entry.model = response.responseModel ?? entry.model
         progress('model', true)
@@ -480,7 +485,7 @@ export class Tasks {
             + 'When corrected code is requested, honor the requested format and write actual line breaks in multiline source. '
             + 'Do not claim you executed or verified any code. ' + recovery },
           { role: 'user', content: JSON.stringify({ objective: entry.job.objective, material: entry.job.input }) },
-        ], signal, { maxTokens: entry.error === 'OUTPUT_TRUNCATED' ? 4096 : 1536, onProgress: () => progress('model') })
+        ], signal, { thinking, maxTokens: entry.error === 'OUTPUT_TRUNCATED' ? 4096 : 1536, onProgress: () => progress('model') })
         this.addUsage(entry, response.usage)
         entry.model = response.responseModel ?? entry.model
         progress('model', true)

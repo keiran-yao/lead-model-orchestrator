@@ -272,3 +272,134 @@ test('resilient read can transfer only after the configured server bound, before
   assert.deepEqual(trace.attempts.map(a => a.error), ['LMO_SERVER_LIMIT', undefined])
   assert.equal(trace.attempts[1].requestedModel, 'local')
 })
+
+test('cold start picks a qualified worker and keeps reasoning on for cross-row analysis', async () => {
+  const { classifyRead, thinkingFor } = await import('../src/step-policy.ts')
+  const classify = (content: string) => classifyRead([{ role: 'user', content }])
+  assert.equal(classify('提取编号仅输出编号：工单编号 T01'), 'extract')
+  assert.equal(classify('提取日志中等待最长的请求ID，计算耗时'), 'analysis')
+  assert.equal(thinkingFor('qwen38-fp8', 'extract'), false)
+  assert.equal(thinkingFor('Qwen38', 'analysis'), true)
+  assert.equal(thinkingFor('another-provider', 'analysis'), undefined)
+  const r = new Router()
+  r.configure(pool)
+  assert.equal(r.select(pool, { ...payload, preferWorker: true }, 'read').id, 'local')
+  assert.equal(r.select({ ...pool, workers: [{ ...pool.workers[0], capabilities: ['analysis'] }] },
+    { ...payload, preferWorker: true }, 'read').id, 'lead')
+  assert.equal(r.select({ ...pool, mode: 'primary' }, { ...payload, preferWorker: true }, 'read').id, 'lead')
+})
+
+test('post-read handoff preserves tool IDs, removes private reasoning and refuses write tools', async () => {
+  const bodies: any[] = []
+  const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], id: 'qwen38-fp8' }] })
+  const gateway = new Gateway(async () => 'test', async (_, init) => {
+    bodies.push(JSON.parse(String(init?.body)))
+    return new Response('data: ' + JSON.stringify({ choices: [{ delta: { content: 'OK' }, finish_reason: 'stop' }] }) + '\n\n')
+  })
+  gateway.configure(policy)
+  const trace: TurnTrace = { session: 's', turn: 2, startedAt: Date.now(), signal, attempts: [], include: new Set() }
+  const route = new LeadRoute(() => policy, gateway, {} as any, () => trace)
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: '读文件后只返回status值' }] },
+    { role: 'assistant', content: [{ type: 'reasoning', text: 'private' },
+      { type: 'tool-call', name: 'read', id: 'one', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'one', content: [{ type: 'text', text: '{"status":"OK"}' }] },
+  ]
+  const run = (tool: string) => Array.fromAsync(route.stream({ provider: 'lmo', model: 'lmo', sessionId: 's',
+    signal, messages, tools: [{ name: tool, parameters: {} }] }))
+  await run('read')
+  assert.equal(bodies[0].model, 'qwen38-fp8')
+  assert.equal(bodies[0].chat_template_kwargs.enable_thinking, false)
+  assert.equal(bodies[0].messages[1].reasoning_content, undefined)
+  assert.equal(bodies[0].messages[2].tool_call_id, 'one')
+  messages[0].content[0].text = '分析请求等待时序'
+  await run('read')
+  assert.equal(bodies[1].chat_template_kwargs.enable_thinking, true)
+  await run('shell')
+  assert.equal(bodies[2].model, 'lead')
+  assert.equal(bodies[2].messages[1].reasoning_content, 'private')
+  messages[2].toolCallId = 'bad'
+  await run('read')
+  assert.equal(bodies[3].model, 'lead')
+  assert.equal(bodies.length, 4)
+})
+
+test('one severe first-generation delay steers the next eligible call without parallel retries', async () => {
+  let now = 0
+  const r = new Router(undefined, () => now)
+  r.configure(pool)
+  const a = await r.acquire(pool.endpoints[0], payload, signal, 'read')
+  r.dispatch(a)
+  now += 8000
+  r.packet(a, { choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] })
+  r.finish(a)
+  assert.equal(r.select(pool, payload, 'read').id, 'local')
+  assert.equal(r.stats().dispatched, 1)
+  now += 31000
+  assert.equal(r.select(pool, payload, 'read').id, 'lead')
+})
+
+test('early first packet does not conceal a long generation', () => {
+  let now = 0
+  const r = new Router(undefined, () => now)
+  r.configure(pool)
+  return r.acquire(pool.endpoints[0], payload, signal, 'read').then(permit => {
+    r.dispatch(permit)
+    now = 210
+    r.packet(permit, { choices: [{ delta: { reasoning: 'thinking' } }] })
+    now = 22537
+    r.packet(permit, { choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] })
+    r.finish(permit)
+    assert.equal(r.select(pool, payload, 'read').id, 'local')
+  })
+})
+
+test('paired trial requires complete matching blocks and retains every failed arrival', async () => {
+  const { summarizeTrial } = await import('../bench/paired-summary.mjs')
+  const rows = ['classic', 'adaptive'].flatMap(strategy =>
+    ['extract', 'code', 'log', 'tool', 'trace'].map(task => ({ pair: 0, task, strategy,
+      ok: strategy === 'classic' || task !== 'log', ms: 1000, queue: 1,
+      attempts: [{ requestedModel: 'test', elapsedMs: 999, usage: { totalTokens: 5 } }] })))
+  assert.throws(() => summarizeTrial(rows.slice(1)), /Incomplete/)
+  const result = summarizeTrial(rows)
+  assert.equal(result.adaptive.p95, Infinity)
+  assert.equal(result.adaptive.accepted, 4)
+  assert.equal(result.adaptive.tokens, 25)
+  assert.equal(result.classic.p95, 1000)
+  assert.equal(result.ratioUpper95, Infinity)
+})
+
+test('the metered worker path preserves Qwen thinking for analysis and Classic keeps the old setting', async () => {
+  const { Tasks } = await import('../src/tasks.ts')
+  const { meterWorkerCalls } = await import('../src/metering.ts')
+  const seen: boolean[] = []
+  const gateway = new Gateway(async () => 'test', async (_, init) => {
+    seen.push(JSON.parse(String(init?.body)).chat_template_kwargs.enable_thinking)
+    return Response.json({ choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] })
+  })
+  const ctx = { llm: {}, waterfall: (_: unknown, _event: string, _opts: unknown, next: () => unknown) => next() }
+  const tasks = new Tasks(gateway, undefined, meterWorkerCalls(ctx, gateway))
+  const owner = { session: 'worker-test', turn: 1, signal, include: new Set<string>() }
+  try {
+    for (const [strategy, objective] of [['adaptive', '计算时序差异'], ['adaptive', '提取编号：A1'], ['classic', '分析原因']]) {
+      const policy = parsePool({ ...base, strategy, workers: [{ ...base.workers[0], id: 'qwen38-fp8' }] })
+      gateway.configure(policy)
+      const [task] = tasks.dispatch(owner, strategy + objective, [{ kind: 'analysis', objective, input: 'sample' }], policy)
+      await tasks.collect(owner, [task!.id], signal, true, false)
+    }
+    assert.deepEqual(seen, [true, false, false])
+  } finally { tasks.dispose() }
+})
+
+test('code review stays on the lead when read is the only substitute qualification', async () => {
+  const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], capabilities: ['read'] }] })
+  const gateway = new Gateway(async () => 'test', async () =>
+    new Response('data: ' + JSON.stringify({ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }) + '\n\n'))
+  gateway.configure(policy)
+  const trace: TurnTrace = { session: 'review', turn: 1, startedAt: Date.now(), signal, attempts: [], include: new Set() }
+  const route = new LeadRoute(() => policy, gateway, {} as any, () => trace)
+  await Array.fromAsync(route.stream({ provider: 'lmo', model: 'lmo', sessionId: trace.session, signal,
+    messages: [{ role: 'user', content: [{ type: 'text', text: '代码审查并分析边界条件' }] }], tools: [] }))
+  assert.equal(trace.attempts[0].step, 'review')
+  assert.equal(trace.attempts[0].requestedModel, 'lead')
+})

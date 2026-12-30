@@ -6,6 +6,8 @@ Select **LMO-1.5** in the Harness model selector to keep native streaming with a
 
 ## Language Model Orchestrator 1.5.0
 
+Adaptive routing can use a qualified worker from the first eligible extraction or analysis step. Qwen workers disable thinking for simple extraction and single-field readbacks. Analysis retains thinking. Read-only tool histories must be paired and private reasoning stays on the original route.
+
 Choose A for existing behavior. B enables single-send scheduling and shared limits. Mark workers as read-capable only after verifying access and model compatibility. C permits a pre-output handoff to a verified independent worker on refusal or expiry of a trusted server bound. D also allows a delayed hedge for tool-free requests. Both extra paths require positive per-task baseline tokens and request counts. A zero token baseline disables the total cap. Never mark unknown isolation or cancellation as verified. Ordinary steps with write tools stay on the lead. The legacy direct/report retry flows run only in A. Use Refresh snapshot to inspect live groups and queue state.
 
 ## Installation and setup

@@ -4,7 +4,7 @@ import type { ModelActivity } from './model-activity.ts'
 
 type Complete = Gateway['complete']
 type Response = Awaited<ReturnType<Complete>>
-type MeteredOptions = Pick<NonNullable<Parameters<Complete>[4]>, 'tools' | 'maxTokens' | 'onProgress'>
+type MeteredOptions = Pick<NonNullable<Parameters<Complete>[4]>, 'tools' | 'maxTokens' | 'onProgress' | 'thinking'>
 export type WorkerCompletion = (sessionId: string, endpoint: Endpoint, model: Model,
   messages: Parameters<Complete>[2], signal: AbortSignal, options: MeteredOptions) => Promise<Response>
 
@@ -21,7 +21,7 @@ export function meterWorkerCalls(ctx: any, gateway: Gateway, activity?: ModelAct
       const running = activity?.begin(sessionId, 'worker', model.id)
       try {
         result = await gateway.complete(endpoint, model.id, messages, signal, {
-          ...options, thinking: false, onUsage: value => { usage = usageFrom(value) }, onPacket: running?.observe,
+          ...options, onUsage: value => { usage = usageFrom(value) }, onPacket: running?.observe,
           onDispatch: running?.dispatched,
         })
       } finally {
