@@ -6,7 +6,7 @@ Select **LMO-1.5** in the Harness model selector to keep native streaming with a
 
 ## Language Model Orchestrator 1.5.0
 
-Adaptive routing prefers a qualified worker for short extraction requests from the first step. Analysis and post-tool steps prefer the healthy lead until there is evidence to switch. Qwen workers disable thinking for simple extraction and single-field readbacks. Analysis retains thinking. Read-only tool histories must be paired and private reasoning stays on the original route.
+Adaptive routing prefers the healthy lead by default and selects an authorized alternative only on resource, recent severe delay, or measured performance evidence. For a host-verified read-only DSH session, the substitute receives only the established read-tool allowlist; the lead retains the full tool catalog. Writable or unknown scopes remain conservative. Qwen workers disable thinking for simple extraction and single-field readbacks. Analysis retains thinking. Read-only tool histories must be paired and private reasoning stays on the original route.
 
 Choose A for existing behavior. B enables single-send scheduling and shared limits. Mark workers as read-capable only after verifying access and model compatibility. C permits a pre-output handoff to a verified independent worker on refusal or expiry of a trusted server bound. D also allows a delayed hedge for tool-free requests. Both extra paths require positive per-task baseline tokens and request counts. A zero token baseline disables the total cap. Never mark unknown isolation or cancellation as verified. Ordinary steps with write tools stay on the lead. The legacy direct/report retry flows run only in A. Use Refresh snapshot to inspect live groups and queue state.
 

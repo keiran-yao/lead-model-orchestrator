@@ -1,5 +1,5 @@
 import { classifyRead, readSnapshot, thinkingFor, type ReadStep } from './step-policy.ts'
-import { ExtraAttempts, guardedRead, routed, separate } from './read-safety.ts'
+import { ExtraAttempts, guardedRead, readTools, routed, separate } from './read-safety.ts'
 import { prefillCost } from './router.ts'
 import type { Model } from './config.ts'
 import { assist } from './engineering.ts'
@@ -377,7 +377,7 @@ export class LeadRoute extends LlmAdapter {
     if (remaining <= 0) throw new LlmError(reportTimeoutMessage, reportTimeoutCode)
     const context = new Set<WireMessage>()
     const messages = harnessMessages(options.messages, options.system, context)
-    if (trace && !job && continuationIndex === undefined) {
+    if (trace && !job && continuationIndex === undefined && !(routed(pool) && trace.readOnlyScope)) {
       const errors = new Set<string>(options.messages.filter((m: any) => m.role === 'tool' && m.isError).map((m: any) => m.toolCallId))
       assist(pool, trace, messages.filter(row => !context.has(row)), this.tasks,
         !!options.tools?.some((t: any) => t.name === 'lmo_collect'), errors)
@@ -403,7 +403,15 @@ export class LeadRoute extends LlmAdapter {
       ...(tools?.length ? { tools } : {}), ...(continuationIndex !== undefined ? { tool_choice: 'none' } : {}), ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
       ...(options.stop?.length ? { stop: options.stop } : {}),
     }
-    const snapshot = routed(pool) ? readSnapshot(messages, tools) : undefined
+    // The ordinary primary retains its complete host tool inventory. A verified
+    // read-only host may offer only the established read allowlist to a substitute.
+    // Do not widen the whitelist, transfer unsafe history, or infer permissions
+    // from prompt text. If no permitted tool remains, keep the primary.
+    const mixed = !!tools?.some(t => !readTools.has(t.function.name))
+    const scoped = mixed && trace?.readOnlyScope === true
+    const scopedTools = scoped ? tools!.filter(t => readTools.has(t.function.name)) : tools
+    const snapshot = routed(pool) && (!scoped || scopedTools?.length)
+      ? readSnapshot(messages, scopedTools, context) : undefined
     if (!routed(pool) || !trace || trace.off || trace.preview || trace.force || !pool.autoRoute
       || pool.mode === 'primary' || job || continuationIndex !== undefined || !snapshot) {
       yield* this.attempt(pool, options, payload, remaining, trace, job, continuationIndex)
@@ -413,27 +421,39 @@ export class LeadRoute extends LlmAdapter {
     const total = pool.deadlineMs ?? 900_000
     const reserve = tools?.length ? Math.min(30_000, Math.floor(total * 0.2)) : 0
     const left = () => total - reserve - Math.max(0, Date.now() - trace.startedAt)
-    const step = classifyRead(snapshot)
+    const step = classifyRead(snapshot.filter(row => !context.has(row)))
     if (step === 'review') {
       yield* this.attempt(pool, options, payload, remaining, trace, undefined, undefined, undefined, step)
       return
     }
-    // The shared worker has a higher long-input prefill cost. For tool
-    // continuations and analysis, switch only on health or measured speed.
-    const preferWorker = !tools?.length && step === 'extract' && prefillCost(payload) < 4096
-    const selected = this.gateway.select(pool, { ...payload, preferWorker, remainingMs: left() }, 'read')
+    // Unknown initial intents with a mixed inventory remain on the primary;
+    // record read transport health so the next verified read continuation can
+    // be reassessed. The primary's normal streaming behavior is unchanged.
+    if (scoped && step === 'general') {
+      yield* this.attempt(pool, options, payload, remaining, trace, undefined, undefined, undefined, step, true)
+      return
+    }
+    const restriction = 'Read-only routing: only advertised read tools are available. Do not delegate, mutate, or request approval to write. Use existing results; never replay a completed tool call.'
+    const lastSystem = snapshot.findLastIndex(row => row.role === 'system')
+    const workerMessages = scoped ? (lastSystem >= 0
+      ? snapshot.map((row, i) => i === lastSystem ? { ...row, content: (row.content ?? '') + '\n' + restriction } : row)
+      : [{ role: 'system' as const, content: restriction }, ...snapshot]) : snapshot
+    const workerPayload = { ...payload, messages: workerMessages, tools: scopedTools?.length ? scopedTools : undefined }
+    const selected = this.gateway.select(pool, { ...payload, remainingMs: left() }, 'read', undefined, workerPayload)
     const endpoint = (model: Model) => pool.endpoints.find(e => e.id === model.endpoint)!
     const branch = (model: Model, phase: ModelAttempt['phase']) => (signal: AbortSignal) => {
       const worker = model !== pool.primary
       const thinking = worker ? thinkingFor(model.id, step) : undefined
-      const body = { ...payload, model: model.id, messages: worker ? snapshot : messages,
+      const body = { ...(worker ? workerPayload : payload), model: model.id,
         ...(thinking === undefined ? {} : { chat_template_kwargs: { enable_thinking: thinking } }) }
       return this.attempt({ ...pool, primary: model }, { ...options, signal }, body,
         remaining, trace, undefined, undefined, phase, step)
     }
     const first = branch(selected, 'read-route')
     if (tools?.length) {
-      // Do not expose partial tool arguments from a substitute model.
+      // Healthy primary keeps its full catalog and streams as usual. A worker
+      // may only publish a fully validated result; no partial tool arguments.
+      if (scoped && selected === pool.primary) { yield* first(options.signal); return }
       const chunks = await Array.fromAsync(first(options.signal))
       for (const chunk of chunks) { options.signal.throwIfAborted(); yield chunk }
       return
@@ -460,7 +480,7 @@ export class LeadRoute extends LlmAdapter {
   }
 
   private async *attempt(pool: Pool, options: any, payload: any, remaining: number, trace?: TurnTrace,
-    job?: ReportJob, continuationIndex?: number, routePhase?: ModelAttempt['phase'], step?: ReadStep): AsyncGenerator<any> {
+    job?: ReportJob, continuationIndex?: number, routePhase?: ModelAttempt['phase'], step?: ReadStep, learnRead = false): AsyncGenerator<any> {
     const endpoint = pool.endpoints.find(entry => entry.id === pool.primary.endpoint)!
     let terminal = false
     const bodyWait = job ? new AbortController() : undefined
@@ -503,7 +523,7 @@ export class LeadRoute extends LlmAdapter {
             endpoint.serverLimitMs + 1000)
         }
       }
-      for await (const packet of this.gateway.stream(endpoint, payload, budget.signal, undefined, dispatched, routePhase ? 'read' : undefined)) {
+      for await (const packet of this.gateway.stream(endpoint, payload, budget.signal, undefined, dispatched, routePhase || learnRead ? 'read' : undefined)) {
         budget.progress()
         running.observe(packet)
         responseModel = modelIdFrom(packet.model) ?? responseModel

@@ -9,3 +9,11 @@
 export function requireWritable(turn: { preview: boolean }) {
   if (turn.preview) throw new Error('LMO_PREVIEW_ONLY')
 }
+
+// Only the host's resolved session policy may authorize a restricted read lane.
+// Missing or incompatible SDK services must keep the original conservative path.
+export function hostReadOnly(ctx: any, session: any): boolean {
+  if (!session) return false
+  try { return ctx.get('sandboxPolicy')?.resolve({ session })?.mode === 'read-only' }
+  catch { return false }
+}

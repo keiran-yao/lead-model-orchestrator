@@ -10,7 +10,7 @@ export class GatewayError extends Error {
   get retryable() { return ['RATE_LIMIT', 'UPSTREAM', 'TRANSPORT', 'TIMEOUT', 'OUTPUT_TRUNCATED', 'OUTPUT_FORMAT'].includes(this.code) }
 }
 
-type Payload = { preferWorker?: boolean; model?: string; messages?: unknown[]; tools?: unknown[]; max_tokens?: number; remainingMs?: number }
+type Payload = { model?: string; messages?: unknown[]; tools?: unknown[]; max_tokens?: number; remainingMs?: number }
 
 // A deliberately conservative cost proxy when an endpoint does not expose its tokenizer.
 export function prefillCost(input: object) {
@@ -107,8 +107,12 @@ export class Router {
     })
   }
 
+  private profileKey(endpoint: Endpoint, model: string, kind: string, cost: number) {
+    return identity(endpoint.baseURL, model, kind, String(cost < 4096 ? 0 : cost < 16384 ? 1 : 2))
+  }
+
   private profile(endpoint: Endpoint, model: string, kind: string, cost: number) {
-    const key = identity(endpoint.baseURL, model, kind, String(cost < 4096 ? 0 : cost < 16384 ? 1 : 2))
+    const key = this.profileKey(endpoint, model, kind, cost)
     let route = this.routes.get(key)
     const cutoff = this.now() - 1_800_000
     if (!route || !route.samples.length || route.samples.at(-1)!.at < cutoff) {
@@ -121,12 +125,11 @@ export class Router {
     return route
   }
 
-  select(pool: Pool, input: object, kind: Capability, excluded: Model[] = []) {
+  select(pool: Pool, input: object, kind: Capability, excluded: Model[] = [], workerInput?: object) {
     const payload = input as Payload
     const primary = kind === 'read'
     const anchor = primary ? pool.primary : pool.workers[0]
     if (!enabled(pool)) return anchor
-    const cost = prefillCost(input)
     const remaining = payload.remainingMs ?? pool.deadlineMs ?? ROUTING_DEFAULTS.deadlineMs
     if (remaining <= 0) throw new GatewayError('TIMEOUT')
     const choices = (primary ? [pool.primary, ...pool.workers] : pool.workers)
@@ -134,8 +137,9 @@ export class Router {
       .filter(model => primary && same(pool.primary, model) || (
         (!primary || pool.mode !== 'primary') &&
         (model.capabilities?.includes(kind) ?? !primary)))
-      .filter(model => cost + (payload.max_tokens ?? 0) <= model.contextWindow)
-      .map(model => {
+      .map(model => ({ model, cost: prefillCost(primary && !same(pool.primary, model) && workerInput ? workerInput : input) }))
+      .filter(({ model, cost }) => cost + (payload.max_tokens ?? 0) <= model.contextWindow)
+      .map(({ model, cost }) => {
         const endpoint = target(pool, model)
         const groups = this.resources(pool, endpoint)
         const route = this.profile(endpoint, model.id, kind, cost)
@@ -147,17 +151,20 @@ export class Router {
         const onTime = enough ? route.samples.filter(s => !s.failed && s.elapsed <= remaining).length / n : 0
         const p90 = enough ? quantile(route.samples.map(s => s.failed ? Infinity : s.elapsed), 0.9) : Infinity
         const failed = route.samples.at(-1)?.failed && this.now() - route.samples.at(-1)!.at < 30_000
-        const last = route.samples.at(-1)
+        // A recent severe wait for an equal-or-smaller input is relevant to a
+        // growing read continuation. Do not extrapolate a large-input prefill
+        // stall to a smaller request, or carry this signal indefinitely.
+        const comparable = primary ? [0, 4096, 16384].filter(bucket => bucket <= cost)
+          .map(bucket => this.routes.get(this.profileKey(endpoint, model.id, kind, bucket))?.samples.at(-1))
+          .filter((s): s is Sample => !!s && this.now() - s.at < 30_000) : []
+        const last = comparable.reduce<Sample | undefined>((latest, next) => !latest || next.at > latest.at ? next : latest, route.samples.at(-1))
         const stalled = !!last && (last.first >= 5000 || last.elapsed >= 15000) && this.now() - last.at < 30_000
         return { model, blocked, degraded, failed: !!failed, stalled, enough, p90, onTime }
       })
     if (!choices.length) throw new GatewayError('NO_ELIGIBLE_MODEL')
-    // Prefer qualified workers for bounded reads even before a bucket has
-    // enough samples. Availability, recent failures and measured speed win.
-    if (primary && payload.preferWorker) choices.sort((a, b) =>
-      Number(same(a.model, anchor)) - Number(same(b.model, anchor)))
-    // One single-send sample per 50 decisions prevents permanent cold-start lock-in.
-    const explore = ++this.decisions % 50 === 0 && !payload.tools?.length && remaining > 30_000
+    // Keep the healthy primary on ordinary reads. Exploration remains confined
+    // to independent worker jobs, never as a quota for primary/worker traffic.
+    const explore = !primary && ++this.decisions % 50 === 0 && !payload.tools?.length && remaining > 30_000
       ? choices.find(c => !same(c.model, choices[0].model) && !c.enough && !c.blocked && !c.degraded && !c.failed && !c.stalled)
       : undefined
     const best = explore ?? choices.reduce((a, b) => {

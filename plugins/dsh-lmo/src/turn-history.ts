@@ -29,6 +29,7 @@ export type TurnTrace = Turn & {
   force?: boolean
   off?: boolean
   preview?: boolean
+  readOnlyScope?: boolean
   routing?: Routing
   collectWaitMs?: number
   startedAt: number
