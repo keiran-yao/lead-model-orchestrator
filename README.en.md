@@ -6,9 +6,13 @@ LMO runs locally on Windows. DeepSeek plans and reviews the final result, while 
 
 LMO provides a DeepSeek Harness plugin for lead-worker model collaboration, source evidence extraction, isolated code patches, and live model activity. It also includes a standalone Python CLI and MCP server. Licensed under [MIT](LICENSE).
 
+## 1.4.4 release
+
+Balanced mode enables background analysis of engineering tool output. See the [validation guide](docs/LMO-1.4.4.md). The public 1.3.13 release below is the previous build.
+
 ## Download and install the plugin
 
-The verified combination is **LMO 1.3.13 / DSH 0.2.2-rc.5 / Windows desktop**. Other DSH versions have not been verified; the compatibility declaration remains limited to the tested version.
+The verified combination is **LMO 1.3.13 / DSH 0.2.2-rc.5 / Windows desktop**. The 1.4.4 plugin also targets DSH desktop 0.3.0-rc.2.
 
 Download `dsh-lmo-1.3.13.tgz` from the [Release](https://github.com/yaoqinran/lead-model-orchestrator/releases/tag/v1.3.13), install it through the DSH Plugins page, and enable it immediately. Python and local compilation are not required. Checksums are available in `SHA256SUMS-1.3.13.txt` on the same release page.
 
@@ -34,7 +38,7 @@ Feature optimization is currently frozen. Small-sample validation does not estab
 
 ## DeepSeek Harness desktop
 
-For everyday conversations, install the [Harness plugin](plugins/dsh-lmo/README.en.md). Configure lead and worker models under Settings → Models → LMO, then select **LMO-1.3** below the chat input. Actual worker tasks appear in the same turn's LMO activity panel. The plugin targets Harness `0.2.2-rc.5` and OpenAI Chat Completions.
+For everyday conversations, install the [Harness plugin](plugins/dsh-lmo/README.en.md). Configure lead and worker models under Settings → Models → LMO, then select **LMO-1.4** below the chat input. Actual worker tasks appear in the same turn's LMO activity panel. The plugin targets Harness `0.2.2-rc.5` and OpenAI Chat Completions.
 
 ## Local setup
 

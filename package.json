@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-lmo",
-  "version": "1.3.13",
+  "version": "1.4.4",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness plugin for lead-worker model orchestration, source evidence, isolated code patches, and live model activity.",
@@ -10,7 +10,7 @@
   "homepage": "https://github.com/yaoqinran/lead-model-orchestrator#readme",
   "bugs": { "url": "https://github.com/yaoqinran/lead-model-orchestrator/issues" },
   "keywords": ["dsh-plugin", "deepseek-harness", "model-orchestration", "multi-model", "code-assistant", "source-evidence"],
-  "engines": { "node": ">=24", "dsh": "0.2.2-rc.5" },
+  "engines": { "node": ">=24", "dsh": ">=0.2.2-rc.5 <1.0.0-0" },
   "exports": {
     ".": "./plugins/dsh-lmo/lib/index.js",
     "./client": "./plugins/dsh-lmo/lib/client.js",

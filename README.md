@@ -6,9 +6,13 @@ LMO 在 Windows 本机运行，使用 DeepSeek 规划和终审，把独立、可
 
 LMO 提供 DeepSeek Harness 主次模型协作插件、源码证据提取、隔离代码补丁和实时模型活动显示，并包含独立 Python CLI 与 MCP 服务。使用 [MIT 许可证](LICENSE)。
 
+## 1.4.4
+
+默认均衡模式，支持工程工具输出并行分析。见[安装与日志导出](docs/LMO-1.4.4.md)。下方 1.3.13 链接为历史公开版。
+
 ## 插件下载与公开安装
 
-已验证版本为 **LMO 1.3.13 / DSH 0.2.2-rc.5 / Windows 桌面端**。其他 DSH 版本尚未验证，兼容范围保留为已测试版本。
+已验证版本为 **LMO 1.3.13 / DSH 0.2.2-rc.5 / Windows 桌面端**。1.4.4 另支持桌面版 DSH 0.3.0-rc.2。
 
 推荐从 [Release](https://github.com/yaoqinran/lead-model-orchestrator/releases/tag/v1.3.13) 下载 `dsh-lmo-1.3.13.tgz`，在 DSH「插件 → 添加插件」中选择安装包并立即启用。无需 Python，也无需本地编译；校验值见同页 `SHA256SUMS-1.3.13.txt`。
 
@@ -34,7 +38,7 @@ GitHub 安装通过 `prepare` 构建入口。pnpm 若要求批准构建，请先
 
 ## DeepSeek Harness 桌面端
 
-要在日常对话中使用 LMO，请安装 [Harness 插件](plugins/dsh-lmo/README.md)。在「设置 → 模型 → LMO」配置主、次模型，在聊天框下方选择 **LMO-1.3**。次模型实际执行的任务会显示在同一轮的「LMO · 次模型活动」中。插件适配 Harness `0.2.2-rc.5` 和 OpenAI Chat Completions。
+要在日常对话中使用 LMO，请安装 [Harness 插件](plugins/dsh-lmo/README.md)。在「设置 → 模型 → LMO」配置主、次模型，在聊天框下方选择 **LMO-1.4**。次模型实际执行的任务会显示在同一轮的「LMO · 次模型活动」中。插件适配 Harness `0.2.2-rc.5` 和 OpenAI Chat Completions。
 
 ## 本机搭建
 

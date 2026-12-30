@@ -13,14 +13,16 @@ import { applyReviewed, projectPath, rollbackLatest, workspaceRoot } from './wor
 import { fromHarness } from './host-sdk.ts'
 import { directInput, eligibleTurnText } from './direct-route.ts'
 import { reportInput } from './report-route.ts'
+import { exportDiagnostics } from './diagnostics.ts'
+import { routing } from './engineering.ts'
 import { TurnHistory, type TurnTrace } from './turn-history.ts'
 import { SessionIds } from './session-ids.ts'
 import { requireWritable } from './turn-guard.ts'
 import { inspectSource } from './source-inspection.ts'
 
-const [{ default: z }, { credentialRef }, { defineTool }] = await Promise.all([
+const [{ default: z }, { credentialRef }, { defineTool }, { attributionHeaders }] = await Promise.all([
   fromHarness('@deepseek-ai/schemastery'), fromHarness('@deepseek-ai/dsh-credentials'),
-  fromHarness('@deepseek-ai/dsh-tools'),
+  fromHarness('@deepseek-ai/dsh-tools'), fromHarness('@deepseek-ai/dsh-llm'),
 ])
 
 export const name = 'lmo'
@@ -31,7 +33,7 @@ export const Config = z.object({
   observeBaseline: z.boolean().default(false),
 })
 
-const NON_MUTATION = /(?:只用主模型|仅用主模型|不要委派|do not delegate|primary model only)/i
+const NON_MUTATION = /(?:只用主模型|仅用主模型|不要委派|(?:不要|不用|禁止|禁用|别用)(?:调用|使用|用)?\s*(?:次模型|qwen)|do not delegate|primary model only|do not use (?:the )?(?:worker|qwen))/i
 const FORCE_DELEGATION = /(?:这轮用次模型|使用次模型|use (?:the )?secondary model)/i
 const PREVIEW_ONLY = /(?:只|仅)(?:做|需)?(?:预览|审查)|请勿(?:应用|写回)|不要(?:应用|写回)|preview only|do not apply/i
 const CAPTAIN = 'You are LMO’s only lead model. Answer simple turns directly. '
@@ -155,7 +157,7 @@ export function apply(ctx: any, config: any) {
     const value = (await ctx.credentials.resolve(credentialOf(endpoint)))?.value
     if (!value) throw new GatewayError('MISSING_CREDENTIAL')
     return value
-  })
+  }, fetch, attributionHeaders)
   const activeTurns = new Map<string, TurnTrace & { force: boolean; off: boolean; preview: boolean; pressure: boolean }>()
   const turnStarts = new Map<string, { turn: number; at: number }>()
   const directory = config.stateDirectory || join(process.env.DSH_PROFILE_DIR || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'profiles', 'desktop'), 'lmo')
@@ -205,7 +207,7 @@ export function apply(ctx: any, config: any) {
     let include: Set<string>
     try { include = fileGrants(text) } catch { include = new Set() }
     if (decision.kind !== 'enter') return decision
-    const off = NON_MUTATION.test(text)
+    const off = pool?.mode === 'primary' || NON_MUTATION.test(text)
     const force = FORCE_DELEGATION.test(text)
     const preview = PREVIEW_ONLY.test(text)
     const opening = turnStarts.get(session)
@@ -218,6 +220,8 @@ export function apply(ctx: any, config: any) {
     activeTurns.set(session, { session, turn: step.turn, signal: step.signal,
       startedAt: opening?.turn === step.turn ? opening.at : Date.now(), input, report, attempts: [],
       cwd: step.agent.session.header.cwd, include,
+      routing: usesLmo && pool ? routing(pool, off ? 'primary_only' : preview ? 'preview' : force ? 'requested'
+        : report ? 'report' : input ? 'direct' : eligible ? 'no_direct_match' : 'context_or_policy') : undefined,
       off, force, preview,
       pressure: pool ? tasks.workerPoolUnderPressure(pool) : false })
     return decision
@@ -289,7 +293,13 @@ export function apply(ctx: any, config: any) {
     text: (assembly: any) => {
       if (assembly.modelSelection?.provider !== ROUTE || assembly.modelSelection?.model !== MODEL) return ''
       const turn = activeTurns.get(String(assembly.agent?.session?.id))
-      return CAPTAIN + (turn?.off ? ' The user has disabled delegation for this turn.'
+      const mode = activePool()?.mode
+      const engineering = mode === 'balanced' || mode === 'proactive'
+      return CAPTAIN + (engineering && turn && !turn.off && !turn.preview && !turn.pressure
+        ? ' For engineering workflows, delegate substantial log comparisons, source evidence or script review early, even in sequential workflows. '
+          + 'Use wait=false and continue independent tools while workers run. Collect only at a dependency. '
+          + 'Automatic analysis IDs are already running. Continue independent steps. Use batch findings to avoid rereading unchanged logs. For substantial source searches, dispatch evidence before bulk reads. Verify conclusions against original evidence before acting.'
+        : '') + (turn?.off ? ' The user has disabled delegation for this turn.'
         : turn?.force ? ' The user has requested secondary assistance; dispatch a useful independent task.'
         : turn?.pressure ? ' All worker routes currently face queue pressure. Keep small tasks direct; delegate only a substantial independent deliverable.' : '')
     } })
@@ -307,7 +317,18 @@ export function apply(ctx: any, config: any) {
       ...(output || patch ? { output, patch, verified } : {}),
     }))
   const collect = async (turn: TurnTrace, ids: string[], signal: AbortSignal, wait: boolean, takeover: boolean) => {
+    const start = Date.now()
+    try {
+      return await collectResults(turn, ids, signal, wait, takeover)
+    } finally {
+      if (wait) turn.collectWaitMs = (turn.collectWaitMs ?? 0) + Date.now() - start
+    }
+  }
+  const collectResults = async (turn: TurnTrace, ids: string[], signal: AbortSignal, wait: boolean, takeover: boolean) => {
     const rows = await tasks.collect(turn, ids, signal, wait, takeover)
+    for (const event of turn.routing?.events ?? []) {
+      if (rows.some(row => row.id === event.id && row.output)) event.delivery = 'collected'
+    }
     if (rows.some(row => row.output !== null || row.patch !== null)) turn.collected = true
     return { tasks: resultsForLead(rows) }
   }
@@ -328,7 +349,7 @@ export function apply(ctx: any, config: any) {
     },
   })
   register({
-    name: 'lmo_dispatch', description: 'Queue up to four independent jobs. Wait for results in the same call when dependent.',
+    name: 'lmo_dispatch', description: 'Queue up to four independent jobs. Prefer wait=false and continue other work. Wait only when the next step depends on results.',
     parameters: { wait: { type: 'boolean', description: 'Wait up to 60 seconds and return drafts or pending handles.' },
       tasks: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: {
       kind: { type: 'string', required: true, enum: ['analysis', 'code', 'evidence'] },
@@ -343,6 +364,7 @@ export function apply(ctx: any, config: any) {
       if (turn.off) throw new Error('LMO_DELEGATION_DISABLED')
       const current = activePool()
       if (!current) throw new Error('LMO_UNCONFIGURED')
+      if (current.mode === 'primary') throw new Error('LMO_DELEGATION_DISABLED')
       if (args.tasks.some(task => task.kind === 'code')) {
         if (!turn.cwd) throw new Error('LMO_WORKSPACE_REQUIRED')
         scope(exec.agent, ctx, (await workspaceRoot(turn.cwd, exec.signal)).root, false)
@@ -484,8 +506,9 @@ export function apply(ctx: any, config: any) {
             }))
             return json(res, 200, { pool: pool ?? null, imports, credentials: Object.fromEntries(credentials) })
           }
-          if (req.method !== 'POST' || !['models', 'save'].includes(action ?? '')) return json(res, 405, { error: 'LMO_METHOD' })
+          if (req.method !== 'POST' || !['models', 'save', 'diagnostics'].includes(action ?? '')) return json(res, 405, { error: 'LMO_METHOD' })
           const body = await requestBody(req)
+          if (action === 'diagnostics') return json(res, 200, await exportDiagnostics(directory, Number(body.days)))
           const signal = AbortSignal.timeout(action === 'save' ? 120_000 : 15_000)
           if (action === 'save') return json(res, 200, await save(body, signal))
           const endpoint = settingsEndpoint(body.endpoint)

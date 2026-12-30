@@ -8,7 +8,7 @@
 |---|---|---|
 | [DSH 官方 README](https://github.com/deepseek-ai/deepseek-harness#community-and-support) | 插件仓库添加 `dsh-plugin` Topic 方便发现 | 仓库 Topics 包含该项 |
 | [社区目录同步程序](https://github.com/lwmxiaobei/dsh-plugins/blob/main/scripts/sync-catalog.mjs) | 根目录 `package.json` 声明 `dsh.bundle.patch`，文件存在，仓库公开且非归档、禁用或模板 | 根清单指向 `plugins/dsh-lmo/cordis.patch.yml` |
-| [官方打包说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) | 声明实际支持的 `engines.dsh`；Git 源码安装需构建导出入口 | 固定为已验证的 `0.2.2-rc.5`；根 `prepare` 构建插件 |
+| [官方打包说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) | 声明实际支持的 `engines.dsh`；Git 源码安装需构建导出入口 | 声明 `>=0.2.2-rc.5 <1.0.0-0`，已验证版本见安装说明；根 `prepare` 构建插件 |
 | 同上 | pnpm 对 Git 构建可能要求用户批准；预编译包可直接安装 | README 说明构建许可，Release 提供预编译 `.tgz` |
 
 根目录与子目录使用相同包名 `@local/dsh-lmo`，供两种安装布局解析。此名称未发布到 npm，不应宣传为 npm 安装地址。源码、许可证及发布元数据可以更新，1.3.13 功能代码与既有 Release 附件保持冻结。

@@ -128,3 +128,55 @@ test('a socket failure after a finish reason keeps the completed answer', async 
   for await (const value of gateway.stream(pool.endpoints[0], {}, new AbortController().signal)) packets.push(value)
   assert.equal(packets[0].choices[0].finish_reason, 'stop')
 })
+
+test('lead completes a step before the automatic worker is released, then gets its draft without a duplicate', { timeout: 5000 }, async () => {
+  const { Tasks } = await import('../src/tasks.ts')
+  const { TurnHistory } = await import('../src/turn-history.ts')
+  const { mkdtemp } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const history = new TurnHistory(join(await mkdtemp(join(tmpdir(), 'lmo-engineering-')), 'turns'))
+  const gate = Promise.withResolvers<void>()
+  const entered = Promise.withResolvers<void>()
+  const bodies: any[] = []
+  const gateway = new Gateway(async () => 'test', async (_url, options) => {
+    bodies.push(JSON.parse(String(options?.body)))
+    await entered.promise
+    await new Promise(resolve => setTimeout(resolve, 20))
+    return new Response(packet({ content: 'next' }) + done, { headers: { 'content-type': 'text/event-stream' } })
+  })
+  let count = 0
+  const tasks = new Tasks(gateway, undefined, (async () => {
+    count++
+    entered.resolve()
+    await gate.promise
+    return { message: { role: 'assistant', content: 'draft123' }, finishReason: 'stop', responseModel: 'qwen' }
+  }) as any)
+  const t: TurnTrace = { session: 'engineering', turn: 1, startedAt: Date.now(), attempts: [],
+    signal: new AbortController().signal, include: new Set() }
+  const route = new LeadRoute(() => ({ ...pool, autoRoute: true }), gateway, tasks, () => t)
+  const text = 'error src/test.c ' + 'x'.repeat(600)
+  const options = { provider: 'lmo', model: 'lmo', sessionId: t.session, signal: t.signal,
+    tools: [{ name: 'lmo_collect', parameters: {} }], messages: [
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'abc', name: 'pwsh', arguments: {} }] },
+      { role: 'tool', toolCallId: 'abc', content: [{ type: 'text', text }] },
+      { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'host metadata' }] }] }
+  try {
+    await Array.fromAsync(route.stream(options))
+    assert.equal(bodies[0].messages.at(-1).content, 'host metadata')
+    assert.match(bodies[0].messages.at(-2).content, /background analysis/)
+    const id = t.routing!.events[0].id!
+    assert.equal(tasks.get(t, [id])[0].status, 'running')
+    gate.resolve()
+    await tasks.collect(t, [id], t.signal, true, false)
+    await Array.fromAsync(route.stream(options))
+    assert.match(bodies[1].messages.at(-2).content, /draft123/)
+    assert.equal(count, 1)
+    assert.equal(options.messages[1].content[0].text, text)
+    await history.finish(t, tasks)
+    const saved = await history.read(t.session, 1)
+    assert.ok(saved.workerLeadOverlapMs > 0)
+    assert.equal(saved.routing.events[0].delivery, 'injected')
+    assert.doesNotMatch(JSON.stringify(saved), /draft123|src\/test/)
+  } finally { gate.resolve(); tasks.dispose() }
+})

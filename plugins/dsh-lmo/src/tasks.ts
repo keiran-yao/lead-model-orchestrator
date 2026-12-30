@@ -23,7 +23,7 @@ export type Activity = {
 }
 type Entry = Activity & {
   pool: Pool; owner: Turn; job: Job; abort: AbortController; deadline: number
-  patch?: Patch; output?: string; attemptStartedAt?: number
+  patch?: Patch; output?: string; attemptStartedAt?: number; spans?: [number, number][]
 }
 type StoredActivity = Activity & { samples?: Observation[] }
 
@@ -79,8 +79,7 @@ export class Tasks {
     const key = `${owner.session}/${owner.turn}/${call}`
     const duplicate = this.dedup.get(key)
     if (duplicate) return duplicate.map(id => this.history.get(id))
-    const inTurn = [...this.entries.values()].filter(row => row.session === owner.session && row.turn === owner.turn)
-    if (inTurn.length + jobs.length > 6 || [...this.entries.values()].filter(row => active.has(row.status)).length
+    if ([...this.entries.values()].filter(row => active.has(row.status)).length
         + jobs.length > 24) throw new Error('LMO_QUEUE_LIMIT')
     for (const job of jobs) {
       if (!['analysis', 'code', 'evidence'].includes(job.kind) || typeof job.objective !== 'string'
@@ -188,8 +187,9 @@ export class Tasks {
       calls.set(row.call, batch)
     }
     return {
-      workers: workers.map(({ id, call, model, queueMs, executionMs, finishedAt, status, error, attempt, rateLimits, timeouts }) =>
-        ({ id, call, model, queueMs, executionMs, finishedAt, status, error, attempt, rateLimits, timeouts })),
+      workers: workers.map(({ id, call, kind, model, usage, queuedAt, startedAt, queueMs, executionMs, finishedAt, status, error, attempt, rateLimits, timeouts }) =>
+        ({ id, call, kind, model, usage, queuedAt, startedAt, queueMs, executionMs, finishedAt, status, error, attempt, rateLimits, timeouts,
+          spans: this.entries.get(id)?.spans })),
       batches: [...calls].map(([call, rows]) => ({
         call, tasks: rows.length,
         wallMs: rows.every(row => row.finishedAt !== undefined)
@@ -222,6 +222,15 @@ export class Tasks {
       }
       this.pump()
     } }
+  }
+
+  // Reserve queued slots synchronously, before the pump starts on the next microtask.
+  workerSlotsUsed() {
+    let count = this.inFlight.size
+    for (const row of this.entries.values()) {
+      if (active.has(row.status) && !this.inFlight.has(row.id)) count++
+    }
+    return count
   }
 
   workerPoolUnderPressure(pool: Pool) {
@@ -311,6 +320,8 @@ export class Tasks {
 
   private finishAttempt(entry: Entry, endedAt = Date.now()) {
     if (entry.attemptStartedAt === undefined) return
+    entry.spans ??= []
+    entry.spans.push([entry.attemptStartedAt, endedAt])
     entry.executionMs = (entry.executionMs ?? 0) + Math.max(0, endedAt - entry.attemptStartedAt)
     entry.attemptStartedAt = undefined
   }
