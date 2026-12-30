@@ -1,10 +1,16 @@
-# LMO
+# LMO · Language Model Orchestrator
 
 [简体中文](README.md) | [English](README.en.md)
 
-LMO 在 Windows 本机运行，使用 DeepSeek 规划和终审，把独立、可校验的子任务交给 Qwen。独立 CLI 与 Codex、Claude Code、Gemini CLI 的 MCP 接入使用同一套任务契约与 SQLite 状态。
+LMO 是面向 Windows 工程 Agent 的多模型编排系统。DeepSeek Harness 插件支持主模型、按能力选用的协作模型和可选独立推理节点。Python CLI 和 MCP 服务保留现有执行方式。
 
-LMO 提供 DeepSeek Harness 主次模型协作插件、源码证据提取、隔离代码补丁和实时模型活动显示，并包含独立 Python CLI 与 MCP 服务。使用 [MIT 许可证](LICENSE)。
+## 1.5.0 预览版
+
+在 DSH 里选择 **LMO-1.5**。旧配置默认采用固定主次策略。试用时建议先选 B 动态单发，为已验证的模型勾选「只读步骤」。C 和 D 的额外尝试需配置基线预算。
+
+[安装与设置](plugins/dsh-lmo/README.md) · [实施进度与验收](docs/LMO-1.5.0.md) · [调度设计](docs/lmo-tail-latency-design.md)
+
+使用 Node 24 在仓库根目录依次运行 `npm ci` 和 `npm run package --prefix plugins/dsh-lmo`，生成 `.lmo/dsh-lmo-1.5.0.tgz`。
 
 ## 1.4.4
 

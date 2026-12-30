@@ -1,3 +1,6 @@
+import { GatewayError, Router } from './router.ts'
+export { GatewayError } from './router.ts'
+import type { Capability, Pool, Model } from './config.ts'
 import { PROTOCOL, type Endpoint } from './config.ts'
 
 export type WireCall = { id: string; type: 'function'; function: { name: string; arguments: string } }
@@ -11,13 +14,6 @@ export type WireMessage = {
 export type Tool = { type: 'function'; function: { name: string; description: string; parameters: object } }
 export type Credentials = (endpoint: Endpoint) => Promise<string>
 export type ModelPacketObserver = (packet: unknown) => void
-
-export class GatewayError extends Error {
-  constructor(readonly code: string, readonly status?: number, readonly retryAfter?: number, readonly detail?: string) {
-    super(status ? `${code} (HTTP ${status})` : code)
-  }
-  get retryable() { return ['RATE_LIMIT', 'UPSTREAM', 'TRANSPORT', 'TIMEOUT', 'OUTPUT_TRUNCATED', 'OUTPUT_FORMAT'].includes(this.code) }
-}
 
 // Slow reasoning can still be healthy. Measure inactivity separately from total request time.
 export function progressBudget(parent?: AbortSignal, idleMs = 120_000, totalMs = 900_000) {
@@ -38,8 +34,16 @@ export function progressBudget(parent?: AbortSignal, idleMs = 120_000, totalMs =
 }
 
 export class Gateway {
+  readonly router: Router
+  configure(pool: Pool) { this.router.configure(pool) }
+  beginTurn(pool: Pool, id: string) { this.router.beginTurn(pool, id) }
+  stats() { return this.router.stats() }
+  select(pool: Pool, payload: object, kind: Capability, excluded?: Model[]) {
+    return this.router.select(pool, payload, kind, excluded)
+  }
+
   constructor(private readonly credential: Credentials, private readonly fetcher: typeof fetch = fetch,
-    private readonly attribution: () => Record<string, string> = () => ({})) {}
+    private readonly attribution: () => Record<string, string> = () => ({}), directory?: string) { this.router = new Router(directory) }
 
   async request(endpoint: Endpoint, route: string, signal: AbortSignal, payload?: object, draftKey?: string, onDispatch?: () => void) {
     if (endpoint.protocol !== PROTOCOL) throw new GatewayError('UNSUPPORTED_PROTOCOL')
@@ -83,65 +87,87 @@ export class Gateway {
     onPacket?: ModelPacketObserver
     onDispatch?: () => void
   } = {}): Promise<{ message: WireMessage; usage?: any; finishReason?: string; responseModel?: string }> {
-    const reply = await this.request(endpoint, '/chat/completions', signal, {
+    const payload = {
       model, messages, max_tokens: options.maxTokens ?? 1024,
       ...(options.tools?.length ? { tools: options.tools } : {}),
       ...(options.toolChoice ? { tool_choice: options.toolChoice } : {}),
       ...(options.thinking === undefined ? {} : { chat_template_kwargs: { enable_thinking: options.thinking } }),
       ...(options.onProgress ? { stream: true, stream_options: { include_usage: true } } : {}),
-    }, options.key, options.onDispatch)
-    if (options.onProgress && reply.headers.get('content-type')?.includes('text/event-stream')) {
-      let content = '', reasoning = '', finishReason: string | undefined, usage: unknown, responseModel: string | undefined
-      const calls = new Map<number, WireCall>()
-      try {
-        for await (const packet of this.packets(reply)) {
-          options.onPacket?.(packet)
-          responseModel = modelIdFrom(packet.model) ?? responseModel
-          usage = packet.usage ?? usage
-          const choice = packet.choices?.[0]
-          const delta = choice?.delta
-          if (choice?.finish_reason) finishReason = choice.finish_reason
-          if (!delta) continue
-          const text = delta.content
-          const thought = delta.reasoning_content ?? delta.reasoning
-          if (typeof text === 'string') content += text
-          if (typeof thought === 'string') reasoning += thought
-          if (text || thought || delta.tool_calls?.length) options.onProgress()
-          for (const part of delta.tool_calls ?? []) {
-            const index = part.index ?? 0
-            let call = calls.get(index)
-            if (!call) {
-              call = { id: '', type: 'function', function: { name: '', arguments: '' } }
-              calls.set(index, call)
+    }
+    const permit = await this.router.acquire(endpoint, payload, signal)
+    let failure: unknown
+    try {
+      const reply = await this.request(endpoint, '/chat/completions', signal, payload, options.key, () => {
+        this.router.dispatch(permit)
+        options.onDispatch?.()
+      })
+      if (options.onProgress && reply.headers.get('content-type')?.includes('text/event-stream')) {
+        let content = '', reasoning = '', finishReason: string | undefined, usage: unknown, responseModel: string | undefined
+        const calls = new Map<number, WireCall>()
+        try {
+          for await (const packet of this.packets(reply)) {
+            this.router.packet(permit, packet)
+            options.onPacket?.(packet)
+            responseModel = modelIdFrom(packet.model) ?? responseModel
+            usage = packet.usage ?? usage
+            const choice = packet.choices?.[0]
+            const delta = choice?.delta
+            if (choice?.finish_reason) finishReason = choice.finish_reason
+            if (!delta) continue
+            const text = delta.content
+            const thought = delta.reasoning_content ?? delta.reasoning
+            if (typeof text === 'string') content += text
+            if (typeof thought === 'string') reasoning += thought
+            if (text || thought || delta.tool_calls?.length) options.onProgress()
+            for (const part of delta.tool_calls ?? []) {
+              const index = part.index ?? 0
+              let call = calls.get(index)
+              if (!call) {
+                call = { id: '', type: 'function', function: { name: '', arguments: '' } }
+                calls.set(index, call)
+              }
+              if (typeof part.id === 'string' && part.id) call.id = part.id
+              if (typeof part.function?.name === 'string') call.function.name += part.function.name
+              if (typeof part.function?.arguments === 'string') call.function.arguments += part.function.arguments
             }
-            if (typeof part.id === 'string' && part.id) call.id = part.id
-            if (typeof part.function?.name === 'string') call.function.name += part.function.name
-            if (typeof part.function?.arguments === 'string') call.function.arguments += part.function.arguments
           }
-        }
-      } finally { options.onUsage?.(usage, responseModel) }
-      const tool_calls = [...calls].sort(([a], [b]) => a - b).map(([, call]) => call)
-      if (tool_calls.some(call => !call.id || !call.function.name)) throw new GatewayError('BAD_OUTPUT')
-      return { message: { role: 'assistant', content: content || null,
-        ...(reasoning ? { reasoning_content: reasoning } : {}), ...(tool_calls.length ? { tool_calls } : {}) },
-      usage, finishReason, responseModel }
-    }
-    const body = await reply.json()
-    options.onPacket?.({ model: body?.model, usage: body?.usage })
-    const responseModel = modelIdFrom(body?.model)
-    options.onUsage?.(body?.usage, responseModel)
-    const choice = body?.choices?.[0]
-    const message = choice?.message
-    if (!message || (typeof message.content !== 'string' && !Array.isArray(message.tool_calls))) {
-      throw new GatewayError('BAD_OUTPUT')
-    }
-    return { message, usage: body.usage, finishReason: choice.finish_reason, responseModel }
+        } finally { options.onUsage?.(usage, responseModel) }
+        const tool_calls = [...calls].sort(([a], [b]) => a - b).map(([, call]) => call)
+        if (tool_calls.some(call => !call.id || !call.function.name)) throw new GatewayError('BAD_OUTPUT')
+        return { message: { role: 'assistant', content: content || null,
+          ...(reasoning ? { reasoning_content: reasoning } : {}), ...(tool_calls.length ? { tool_calls } : {}) },
+        usage, finishReason, responseModel }
+      }
+      const body = await reply.json()
+      this.router.packet(permit, body)
+      options.onPacket?.({ model: body?.model, usage: body?.usage })
+      const responseModel = modelIdFrom(body?.model)
+      options.onUsage?.(body?.usage, responseModel)
+      const choice = body?.choices?.[0]
+      const message = choice?.message
+      if (!message || (typeof message.content !== 'string' && !Array.isArray(message.tool_calls))) {
+        throw new GatewayError('BAD_OUTPUT')
+      }
+      return { message, usage: body.usage, finishReason: choice.finish_reason, responseModel }
+    } catch (error) { failure = error; throw error }
+    finally { this.router.finish(permit, failure) }
   }
 
-  async *stream(endpoint: Endpoint, payload: object, signal: AbortSignal, key?: string, onDispatch?: () => void) {
-    const reply = await this.request(endpoint, '/chat/completions', signal,
-      { ...payload, stream: true, stream_options: { include_usage: true } }, key, onDispatch)
-    yield* this.packets(reply)
+  async *stream(endpoint: Endpoint, payload: object, signal: AbortSignal, key?: string, onDispatch?: () => void, kind?: Capability) {
+    const permit = await this.router.acquire(endpoint, payload, signal, kind)
+    let failure: unknown
+    try {
+      const reply = await this.request(endpoint, '/chat/completions', signal,
+        { ...payload, stream: true, stream_options: { include_usage: true } }, key, () => {
+          this.router.dispatch(permit)
+          onDispatch?.()
+        })
+      for await (const packet of this.packets(reply)) {
+        this.router.packet(permit, packet)
+        yield packet
+      }
+    } catch (error) { failure = error; throw error }
+    finally { this.router.finish(permit, failure) }
   }
 
   private async *packets(reply: Response) {

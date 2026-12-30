@@ -132,7 +132,10 @@ export function apply(ctx: any, config: any) {
   const entry = ctx.fiber.entry
   const activePool = (): Pool | undefined => {
     const raw = config.pool.get()
-    return raw === null || raw === undefined ? undefined : parsePool(raw)
+    if (raw === null || raw === undefined) return
+    const pool = parsePool(raw)
+    gateway.configure(pool)
+    return pool
   }
   function sources() {
     const profile = ctx.get('settings')?.describe({ redactSecrets: true })
@@ -153,14 +156,20 @@ export function apply(ctx: any, config: any) {
     return source
   }
   const credentialOf = (endpoint: Endpoint) => endpoint.provider ? credentialRef(sourceOf(endpoint).ref) : keyOf(endpoint)
-  const gateway = new Gateway(async endpoint => {
+  const directory = config.stateDirectory || join(process.env.DSH_PROFILE_DIR || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'profiles', 'desktop'), 'lmo')
+  const credential = async (endpoint: Endpoint) => {
     const value = (await ctx.credentials.resolve(credentialOf(endpoint)))?.value
     if (!value) throw new GatewayError('MISSING_CREDENTIAL')
     return value
-  }, fetch, attributionHeaders)
+  }
+  const gateway = new Gateway(credential, fetch, attributionHeaders, directory)
+  // Configuration probes are user-triggered, not part of an active task's ledger.
+  const probe = new Gateway(credential, fetch, attributionHeaders)
   const activeTurns = new Map<string, TurnTrace & { force: boolean; off: boolean; preview: boolean; pressure: boolean }>()
   const turnStarts = new Map<string, { turn: number; at: number }>()
-  const directory = config.stateDirectory || join(process.env.DSH_PROFILE_DIR || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'profiles', 'desktop'), 'lmo')
+  const beginTurn = (pool: Pool, session: string, turn: number) => {
+    gateway.beginTurn(pool, createHash('sha256').update(JSON.stringify([session, turn])).digest('hex'))
+  }
   const activity = new ModelActivity()
   const sessionIds = new SessionIds()
   const tasks = new Tasks(gateway, join(directory, 'activity.json'), meterWorkerCalls(ctx, gateway, activity))
@@ -176,13 +185,15 @@ export function apply(ctx: any, config: any) {
       const boundary = events?.findLast(event => event.type === 'turn/start' || event.type === 'turn/end')
       const current = opening ?? (boundary?.type === 'turn/start' ? { turn: boundary.data.turn, at: boundary.time } : undefined)
       if (!current) return undefined
-      trace = { session, turn: current.turn, startedAt: current.at, signal, include: new Set(), attempts: [],
+      const pool = activePool()
+      if (pool) beginTurn(pool, session, current.turn)
+      trace = { strategy: pool?.strategy, session, turn: current.turn, startedAt: current.at, signal, include: new Set(), attempts: [],
         off: true, force: false, preview: true, pressure: false }
       activeTurns.set(session, trace)
     }
     activity.startTurn(session, trace.turn)
     return trace
-  }, options => sessionIds.of(options), activity)
+  }, options => sessionIds.of(options), activity, directory)
   const registration = ctx.llm.registerAdapter([ROUTE], lead)
   ctx.effect(() => registration)
   ctx.inject(['settings'], (settingsCtx: any) => {
@@ -216,8 +227,9 @@ export function apply(ctx: any, config: any) {
       ? eligibleTurnText(step.messages ?? [], decision.messages) : undefined
     const report = reportInput(eligible)
     const input = report ? undefined : directInput(eligible)
+    if (usesLmo && pool) beginTurn(pool, session, step.turn)
     if (usesLmo) activity.startTurn(session, step.turn)
-    activeTurns.set(session, { session, turn: step.turn, signal: step.signal,
+    activeTurns.set(session, { strategy: usesLmo ? pool?.strategy ?? 'classic' : undefined, session, turn: step.turn, signal: step.signal,
       startedAt: opening?.turn === step.turn ? opening.at : Date.now(), input, report, attempts: [],
       cwd: step.agent.session.header.cwd, include,
       routing: usesLmo && pool ? routing(pool, off ? 'primary_only' : preview ? 'preview' : force ? 'requested'
@@ -307,6 +319,10 @@ export function apply(ctx: any, config: any) {
   const ownerOf = (exec: any) => {
     const owner = activeTurns.get(String(exec.agent?.session?.id))
     if (!owner || owner.signal.aborted || exec.agent.model.current()?.provider !== ROUTE) throw new Error('LMO_NOT_ACTIVE')
+    const pool = activePool()
+    if (pool?.strategy && pool.strategy !== 'classic' && Date.now() - owner.startedAt >= (pool.deadlineMs ?? 900_000)) {
+      throw new Error('LMO_DEADLINE')
+    }
     return owner
   }
   const output = { schema: { type: 'json' }, render: (_args: unknown, value: unknown) => [{ type: 'text', text: JSON.stringify(value) }] }
@@ -401,7 +417,8 @@ export function apply(ctx: any, config: any) {
       if (!args.reviewed) throw new Error('LMO_REVIEW_REQUIRED')
       const patch = tasks.reviewed(owner, args.id, args.revision)
       if (!owner.cwd || (await workspaceRoot(owner.cwd, exec.signal)).root !== patch.root) throw new Error('LMO_WORKSPACE_CHANGED')
-      const change = await applyReviewed(patch, exec.signal, () => scope(exec.agent, ctx, patch.root, true), recovery)
+      const change = await applyReviewed(patch, exec.signal, () => scope(exec.agent, ctx, patch.root, true), recovery,
+        JSON.stringify(['apply', owner.session, owner.turn, args.id, args.revision]))
       tasks.applied(owner, args.id, change.paths, change.id)
       return { applied: change.paths, revision: args.revision, rollbackId: change.id }
     },
@@ -414,7 +431,8 @@ export function apply(ctx: any, config: any) {
       requireWritable(owner)
       if (!owner.cwd) throw new Error('LMO_WORKSPACE_REQUIRED')
       const { root } = await workspaceRoot(owner.cwd, exec.signal)
-      const result = await rollbackLatest(root, recovery, exec.signal, () => scope(exec.agent, ctx, root, true), args.rollbackId)
+      const result = await rollbackLatest(root, recovery, exec.signal, () => scope(exec.agent, ctx, root, true), args.rollbackId,
+        JSON.stringify(['rollback', owner.session, owner.turn, args.rollbackId ?? 'latest']))
       tasks.reverted(result.id)
       return { restored: result.paths, rollbackId: result.id }
     },
@@ -439,8 +457,8 @@ export function apply(ctx: any, config: any) {
           throw new Error('LMO_IMPORT_MODEL_UNAVAILABLE')
         }
         const key = keys.get(endpoint.id)
-        if (model === pool.primary) await probePrimary(gateway, endpoint, model.id, signal, key)
-        else await gateway.complete(endpoint, model.id, [{ role: 'user', content: 'Reply with OK.' }],
+        if (model === pool.primary) await probePrimary(probe, endpoint, model.id, signal, key)
+        else await probe.complete(endpoint, model.id, [{ role: 'user', content: 'Reply with OK.' }],
           signal, { key, maxTokens: 512, thinking: false })
       }
       const editor = ctx.get('configEditor')
@@ -494,6 +512,9 @@ export function apply(ctx: any, config: any) {
           if (req.method === 'GET' && action === 'activity') {
             const call = bounded(url.searchParams.get('call'), 256, 'tool call ID')
             return json(res, 200, { tasks: tasks.forCall(call) })
+          }
+          if (req.method === 'GET' && action === 'router') {
+            return json(res, 200, { router: gateway.stats() })
           }
           if (req.method === 'GET' && action === 'settings') {
             const pool = activePool()

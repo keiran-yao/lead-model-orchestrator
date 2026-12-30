@@ -309,7 +309,29 @@ type Receipt = { files: { path: string; before: string | null; after: string }[]
 const recoveryDir = (storage: string, root: string) => join(storage,
   hash(Buffer.from(process.platform === 'win32' ? root.toLowerCase() : root)))
 
-export async function applyReviewed(patch: Patch, signal: AbortSignal, authorize: () => void, storage: string) {
+// Called inside locked(root), after all read-only checks. A lost receipt must
+// block further writes, even when a retry arrives with a different call ID.
+async function commitChange<T>(dir: string, operation: string | undefined, target: string, apply: () => Promise<T>) {
+  if (!operation) return apply()
+  const key = hash(Buffer.from(operation))
+  const pending = join(dir, 'pending-write')
+  const receipt = join(dir, key + '.done')
+  try {
+    await writeFile(pending, JSON.stringify({ key, target }), { flag: 'wx', flush: true, mode: 0o600 })
+  } catch (error: any) {
+    if (error.code === 'EEXIST') throw new Error('LMO_WRITE_RECONCILIATION_REQUIRED')
+    throw error
+  }
+  if (await exists(receipt)) {
+    await rm(pending)
+    throw new Error('LMO_OPERATION_ALREADY_COMMITTED')
+  }
+  const result = await apply()
+  await rename(pending, receipt)
+  return result
+}
+
+export async function applyReviewed(patch: Patch, signal: AbortSignal, authorize: () => void, storage: string, operation?: string) {
   return locked(patch.root, async () => {
     authorize()
     if (patch.head !== null) {
@@ -331,17 +353,18 @@ export async function applyReviewed(patch: Patch, signal: AbortSignal, authorize
     const receipt: Receipt = { files: patch.files.map(file => ({
       path: file.path, before: file.preimage?.toString('base64') ?? null, after: hash(file.edit!),
     })), createdDirs: [...createdDirs].sort((a, b) => b.length - a.length) }
-    const temp = join(dir, id + '.tmp')
-    try {
-      await writeFile(temp, JSON.stringify(receipt), { flag: 'wx', mode: 0o600, flush: true })
-      await rename(temp, join(dir, id + '.json'))
-    } finally { await rm(temp, { force: true }) }
-
-    return { id, paths: await replaceFiles(patch.root, patch.files, signal, authorize) }
+    return commitChange(dir, operation, id, async () => {
+      const temp = join(dir, id + '.tmp')
+      try {
+        await writeFile(temp, JSON.stringify(receipt), { flag: 'wx', mode: 0o600, flush: true })
+        await rename(temp, join(dir, id + '.json'))
+      } finally { await rm(temp, { force: true }) }
+      return { id, paths: await replaceFiles(patch.root, patch.files, signal, authorize) }
+    })
   })
 }
 
-export async function rollbackLatest(root: string, storage: string, signal: AbortSignal, authorize: () => void, id?: string) {
+export async function rollbackLatest(root: string, storage: string, signal: AbortSignal, authorize: () => void, id?: string, operation?: string) {
   return locked(root, async () => {
     authorize()
     signal.throwIfAborted()
@@ -360,12 +383,14 @@ export async function rollbackLatest(root: string, storage: string, signal: Abor
       if (!current || hash(current) !== saved.after) throw new Error(`LMO_ROLLBACK_CONFLICT: ${saved.path}`)
       files.push({ path: saved.path, preimage: current, edit: before })
     }
-    const paths = await replaceFiles(root, files, signal, authorize)
-    for (const path of receipt.createdDirs ?? []) {
-      try { await rmdir(await safePath(root, path)) }
-      catch (error: any) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error }
-    }
-    await rename(join(dir, name), join(dir, name.replace(/\.json$/, '.reverted')))
-    return { id: name.slice(0, -5), paths }
+    return commitChange(dir, operation, name, async () => {
+      const paths = await replaceFiles(root, files, signal, authorize)
+      for (const path of receipt.createdDirs ?? []) {
+        try { await rmdir(await safePath(root, path)) }
+        catch (error: any) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error }
+      }
+      await rename(join(dir, name), join(dir, name.replace(/\.json$/, '.reverted')))
+      return { id: name.slice(0, -5), paths }
+    })
   })
 }

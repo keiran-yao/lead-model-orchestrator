@@ -11,7 +11,7 @@ import { identity, Scheduling, type Observation, type Outcome } from './scheduli
 import type { ModelAttempt } from './turn-history.ts'
 
 export type Job = { kind: 'analysis' | 'code' | 'evidence'; objective: string; input?: string; paths?: string[]; root?: string }
-export type Turn = { session: string; turn: number; signal: AbortSignal; cwd?: string; include: Set<string> }
+export type Turn = { startedAt?: number; session: string; turn: number; signal: AbortSignal; cwd?: string; include: Set<string> }
 export type Status = 'queued' | 'running' | 'retrying' | 'succeeded' | 'failed' | 'cancelled' | 'expired' | 'interrupted'
 export type Activity = {
   id: string; session: string; call: string; turn: number; kind: Job['kind']; status: Status; phase?: 'review' | 'applied' | 'takeover' | 'reverted'
@@ -51,7 +51,7 @@ export class Tasks {
   private timer?: ReturnType<typeof setTimeout>
   private disposed = false
 
-  constructor(gateway: Gateway, private readonly store?: string,
+  constructor(private readonly gateway: Gateway, private readonly store?: string,
     private readonly complete: WorkerCompletion = (_session, endpoint, model, messages, signal, options) =>
       gateway.complete(endpoint, model.id, messages, signal, { ...options, thinking: false })) {}
 
@@ -110,7 +110,9 @@ export class Tasks {
       const entry: Entry = {
         id: randomUUID(), session: owner.session, turn: owner.turn, call, kind: job.kind, status: 'queued',
         title: job.objective.replace(/\s+/g, ' ').trim().slice(0, 120),
-        attempt: 0, queuedAt, deadline: queuedAt + (job.kind === 'code' ? pool.codeTimeoutMinutes : 5) * 60_000,
+        attempt: 0, queuedAt, deadline: Math.min(
+          queuedAt + (job.kind === 'code' ? pool.codeTimeoutMinutes : 5) * 60_000,
+          pool.strategy && pool.strategy !== 'classic' ? (owner.startedAt ?? queuedAt) + (pool.deadlineMs ?? 900_000) : Infinity),
         abort: new AbortController(), job, owner, pool,
       }
       this.entries.set(entry.id, entry)
@@ -339,19 +341,22 @@ export class Tasks {
         this.terminal(entry, 'cancelled', 'CANCELLED')
         continue
       }
-      const worker = this.select(entry.pool, entry.kind, () => true, until => { wake = Math.min(wake, until) })
+      const kind = entry.kind === 'code' ? 'code' : 'analysis'
+      const eligible = (model: Model) => !model.capabilities || model.capabilities.includes(kind)
+      if (!entry.pool.workers.some(eligible)) { this.terminal(entry, 'failed', 'NO_ELIGIBLE_MODEL'); continue }
+      const worker = this.select(entry.pool, entry.kind, eligible, until => { wake = Math.min(wake, until) }, entry)
       if (worker) void this.run(entry, worker.model, worker.gateway, worker.route, worker.cap)
     }
     if (Number.isFinite(wake)) this.timer = setTimeout(() => this.pump(), Math.max(1, wake - Date.now()))
   }
 
   private select(pool: Pool, kind: Job['kind'] | 'direct', fits: (model: Model) => boolean,
-    blocked: (until: number) => void = () => {}) {
+    blocked: (until: number) => void = () => {}, entry?: Entry) {
     if (this.disposed || this.inFlight.size >= pool.parallel) return
     const now = Date.now()
     const running = [...this.inFlight.values()]
     const available = pool.workers.flatMap(model => {
-      if (!fits(model)) return []
+      if (!fits(model) || (kind === 'direct' && model.capabilities && !model.capabilities.includes('analysis'))) return []
       const endpoint = endpointOf(model, pool)
       const gateway = identity(endpoint.baseURL)
       const route = identity(endpoint.baseURL, model.id)
@@ -364,6 +369,18 @@ export class Tasks {
         load: running.filter(key => key === gateway + ':' + route).length,
         speed: adaptive || kind === 'direct' ? this.scheduling.speed(route, kind, now) : undefined }]
     })
+    if (entry && pool.strategy && pool.strategy !== 'classic' && available.length) {
+      try {
+        const selected = this.gateway.select(pool, {
+          messages: [{ role: 'user', content: [entry.job.objective, entry.job.input].join('\n') }],
+          remainingMs: entry.deadline - now,
+        }, kind === 'code' ? 'code' : 'analysis', pool.workers.filter(m => !available.some(a => a.model === m)))
+        return available.find(a => a.model.id === selected.id && a.model.endpoint === selected.endpoint)
+      } catch (error) {
+        this.terminal(entry, 'failed', error instanceof GatewayError ? error.code : 'NO_ELIGIBLE_MODEL')
+        return
+      }
+    }
     return available.sort((a, b) => a.load - b.load || (a.speed ?? 0) - (b.speed ?? 0))[0]
   }
 
@@ -494,7 +511,7 @@ export class Tasks {
         this.observeAttempt(entry, gateway, route, code === 'RATE_LIMIT' ? code : 'TIMEOUT',
           error instanceof GatewayError ? error.retryAfter : undefined)
       }
-      if (!cancelled && temporary && entry.attempt < 3 && Date.now() < entry.deadline) {
+      if (!cancelled && temporary && (!entry.pool.strategy || entry.pool.strategy === 'classic') && entry.attempt < 3 && Date.now() < entry.deadline) {
         const jitter = Math.round(Math.random() * 250)
         const cooldown = error instanceof GatewayError && error.retryAfter ? error.retryAfter
           : code === 'RATE_LIMIT' ? 2500 : 500 * 2 ** (entry.attempt - 1)

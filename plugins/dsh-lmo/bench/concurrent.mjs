@@ -69,7 +69,7 @@ async function readTrace(stateDirectory, session, turn) {
   throw new Error('Missing LMO trace. Check mode.stateDirectory, plugin loading, and observeBaseline for primary.')
 }
 
-async function runCell(Harness, config, mode, samples, limit, intervalMs) {
+export async function runCell(Harness, config, mode, samples, limit, intervalMs) {
   const { stateDirectory, ...options } = mode
   const harness = new Harness({ ...config, ...options })
   try {
@@ -91,7 +91,7 @@ async function runCell(Harness, config, mode, samples, limit, intervalMs) {
         const turn = result.events.find(event => event.type === 'turn/start')?.data?.turn
         results[index] = { sample: sample.id, category: sample.category,
           accepted: result.finishReason === 'completed' && normal(result.finalResponse) === normal(sample.expected),
-          elapsedMs: Math.max(0, settled - arrival), driverQueueMs: Math.max(0, launched - arrival),
+          timedOut: result.finishReason === 'timeout', elapsedMs: Math.max(0, settled - arrival), driverQueueMs: Math.max(0, launched - arrival),
           settled, sessionId: result.sessionId, turn: turn ?? 1 }
       }
     }

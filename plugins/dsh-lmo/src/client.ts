@@ -1,4 +1,4 @@
-import { CODE_TIMEOUT_MINUTES, MODEL_LABEL, PRIMARY_MAX_TOKENS, PROTOCOL } from './config.ts'
+import { CAPABILITIES, CODE_TIMEOUT_MINUTES, MODEL_LABEL, PRIMARY_MAX_TOKENS, PROTOCOL, ROUTING_DEFAULTS } from './config.ts'
 import type { ModelCallCount } from './model-activity.ts'
 import type { ReportAudit } from './report-quality.ts'
 
@@ -136,6 +136,31 @@ window.__ModuleLoader__.load({
         notice && h('div', { role: 'status' }, notice))
     }
 
+    function RouterStatus() {
+      const [stats, update] = useState(null as any)
+      const [pending, loading] = useState(false)
+      const [error, setError] = useState(false)
+      async function refresh() {
+        loading(true)
+        setError(false)
+        try { update((await api('router')).router) }
+        catch { update(null); setError(true) }
+        finally { loading(false) }
+      }
+      return h('div', { style: section },
+        h('div', { style: header },
+          h('span', { style: groupTitle }, t('运行中的调度器', 'Running scheduler')),
+          h('button', { type: 'button', style: button, disabled: pending, onClick: refresh },
+            t('刷新运行快照', 'Refresh snapshot'))),
+        error && h('span', { role: 'alert' }, t('快照暂不可用', 'Snapshot unavailable')),
+        stats && h('div', { role: 'status', style: subtle },
+          `${t('在途', 'Active')} ${stats.active} · ${t('等待', 'Waiting')} ${stats.queued} · ${t('隔离', 'Quarantined')} ${stats.quarantined} · ${t('切换', 'Switches')} ${stats.switches}`,
+          ...stats.groups.map((g: any) => h('div', { key: 'group-' + g.id },
+            `${g.id} · ${g.active}/${g.cap} · ${g.prefill} tokens · ${t('冷却', 'Cooldown')} ${Math.ceil(g.cooldownMs / 1000)}s`)),
+          ...stats.routes.map((r: any, i: number) => h('div', { key: 'route-' + i },
+            `${r.model} · n=${r.samples} · ${t('首段', 'First')} ${Math.round(r.firstMs)} ms · ${t('总计', 'Total')} ${Math.round(r.elapsedMs)} ms`))))
+    }
+
     function Settings() {
       const [endpoints, setEndpoints] = useState([endpoint('internal')])
       const [models, setModels] = useState([modelRow('internal', true), modelRow('internal')])
@@ -145,6 +170,7 @@ window.__ModuleLoader__.load({
       const [autoRoute, setAutoRoute] = useState(true)
       const [codeTimeoutMinutes, setCodeTimeoutMinutes] = useState(CODE_TIMEOUT_MINUTES)
       const [primaryMaxTokens, setPrimaryMaxTokens] = useState(PRIMARY_MAX_TOKENS)
+      const [policy, setPolicy] = useState(ROUTING_DEFAULTS)
       const [knownKeys, setKnownKeys] = useState({})
       const [imports, setImports] = useState([])
       const [selectedImport, selectImport] = useState('')
@@ -167,6 +193,7 @@ window.__ModuleLoader__.load({
             setAutoRoute(view.pool.autoRoute !== false)
             setCodeTimeoutMinutes(view.pool.codeTimeoutMinutes ?? CODE_TIMEOUT_MINUTES)
             setPrimaryMaxTokens(view.pool.primaryMaxTokens ?? PRIMARY_MAX_TOKENS)
+            setPolicy(Object.fromEntries(Object.entries(ROUTING_DEFAULTS).map(([k, fallback]) => [k, view.pool[k] ?? fallback])))
             setKnownKeys(Object.fromEntries(view.pool.endpoints.map((row: any) => [
               row.id, view.credentials[row.id] ? row.baseURL : null,
             ])))
@@ -179,7 +206,8 @@ window.__ModuleLoader__.load({
       const editEndpoint = (id: string, patch: object) => setEndpoints((list: any[]) =>
         list.map(row => row.id === id ? { ...row, ...patch } : row))
       const editModel = (index: number, patch: object) => setModels((list: any[]) =>
-        list.map((row, number) => number === index ? { ...row, ...patch } : row))
+        list.map((row, number) => number === index ? { ...row, ...patch,
+          ...('id' in patch || 'endpoint' in patch ? { capabilities: undefined } : {}) } : row))
       const input = (caption: string, attrs: object) => h('label', { style: { display: 'grid', gap: 4, minWidth: 0 } },
         h('span', { style: subtle }, caption), h('input', { style: field, ...attrs }))
       const action = (caption: string, callback: () => void, disabled = false) =>
@@ -190,6 +218,34 @@ window.__ModuleLoader__.load({
           h('input', { type: 'checkbox', role: 'switch', 'aria-label': title, checked,
             onChange: (e: any) => update(e.target.checked) }))
 
+      function policyNumber(caption: string, key: string, min = 0) {
+        return input(caption, { type: 'number', min, step: 1, value: policy[key], 'aria-label': caption,
+          onChange: (e: any) => setPolicy({ ...policy, [key]: Number(e.target.value) }) })
+      }
+      function resourceSettings(row: any) {
+        const groupField = (caption: string, key: string) => input(caption, {
+          value: row[key] ?? '', maxLength: 64, placeholder: t('自动', 'Auto'),
+          onChange: (e: any) => editEndpoint(row.id, { [key]: e.target.value || undefined }),
+        })
+        return h('details', null,
+          h('summary', { style: { ...groupTitle, cursor: 'pointer' } }, row.independent
+            ? t('资源分组 · 独立', 'Resources · independent') : t('资源分组 · 共享', 'Resources · shared')),
+          h('p', { style: subtle }, t('同一网关或同一组 GPU 应分别填写相同组名。未知时留空，按共享资源限流。',
+            'Use matching group names for shared gateways and GPUs. Leave unknown groups blank for shared limits.')),
+          h('div', { style: flow }, groupField(t('网关组', 'Gateway group'), 'gatewayGroup'),
+            groupField(t('算力组', 'Compute group'), 'computeGroup'),
+            input(t('服务端硬上限（毫秒）', 'Server hard limit (ms)'), { type: 'number', min: 1000,
+              max: 86_400_000, value: row.serverLimitMs ?? '', placeholder: t('未知留空', 'Unknown'),
+              onChange: (e: any) => editEndpoint(row.id, { serverLimitMs: e.target.value ? Number(e.target.value) : undefined }) })),
+          h('p', { style: subtle }, t('仅填写服务端保证的排队与执行总时限。客户端超时不能证明服务端已停止。',
+            'Only enter a guaranteed server limit including queue and execution. A client timeout does not confirm cancellation.')),
+          toggle(t('已确认资源独立', 'Verified independent resources'),
+            t('仅限确认网关、配额与算力均独立的节点。', 'Only for verified separate gateways, quotas and compute.'),
+            !!row.independent, independent => editEndpoint(row.id, { independent })),
+          toggle(t('已确认取消可靠', 'Verified cancellation'),
+            t('仅在网关保证取消后停止计算时开启。', 'Enable only if cancellation reliably stops inference.'),
+            !!row.cancelSafe, cancelSafe => editEndpoint(row.id, { cancelSafe })))
+      }
       function addExisting() {
         const source = imports.find((row: any) => row.id === selectedImport)
         if (!source) return
@@ -199,13 +255,15 @@ window.__ModuleLoader__.load({
               .every((model: any) => source.models.some((item: any) => item.id === model.id)))
         const keep = endpoints.filter((row: any) => row.baseURL || row.key || models.some((model: any) => model.endpoint === row.id && model.id))
         if (!matching && keep.length >= 8) { setError(t('最多配置 8 个 API。', 'Up to eight APIs are supported.')); return }
-        const linked = { ...endpoint(matching?.id ?? 'api-' + crypto.randomUUID().slice(0, 8)),
+        const sameSource = matching?.baseURL === source.baseURL
+        const linked = { ...(sameSource ? matching : {}), ...endpoint(matching?.id ?? 'api-' + crypto.randomUUID().slice(0, 8)),
           provider: source.id, name: source.name, baseURL: source.baseURL }
         const retained = models.filter((row: any) => row.endpoint === linked.id
           ? source.models.some((item: any) => item.id === row.id)
           : row.id || keep.some((api: any) => api.id === row.endpoint))
           .map((row: any) => row.endpoint === linked.id
-            ? { ...row, contextWindow: source.models.find((item: any) => item.id === row.id).contextWindow } : row)
+            ? { ...row, capabilities: sameSource ? row.capabilities : undefined,
+                contextWindow: source.models.find((item: any) => item.id === row.id).contextWindow } : row)
         const added = source.models.filter((item: any) => !retained.some((row: any) => row.endpoint === linked.id && row.id === item.id))
           .slice(0, Math.max(0, 17 - retained.length))
           .map((row: any) => ({ ...modelRow(linked.id), id: row.id, contextWindow: row.contextWindow }))
@@ -232,7 +290,7 @@ window.__ModuleLoader__.load({
           const workers = models.filter((row: any) => !row.master).map(({ master, ...row }: any) => row)
           const keys = Object.fromEntries(endpoints.filter((row: any) => row.key).map((row: any) => [row.id, row.key]))
           const pool = { endpoints: endpoints.map(({ key, found, ...row }: any) => row), primary, workers, parallel,
-            adaptive, mode, autoRoute, codeTimeoutMinutes, primaryMaxTokens }
+            adaptive, mode, autoRoute, codeTimeoutMinutes, primaryMaxTokens, ...policy }
           const result = await api('save', { data: { pool, keys } })
           setKnownKeys(Object.fromEntries(result.pool.endpoints.map((row: any) => [row.id, row.baseURL])))
           setEndpoints((rows: any[]) => rows.map(row => ({ ...row, key: '' })))
@@ -245,6 +303,24 @@ window.__ModuleLoader__.load({
         font: 'inherit', fontSize: 14, lineHeight: '22px' }, 'aria-label': t('LMO 模型协作', 'LMO model collaboration') },
         h('summary', { style: { ...groupTitle, cursor: 'pointer' } }, t('LMO · 模型协作', 'LMO · Model collaboration')),
         h('div', { style: { display: 'grid', gap: 10, marginTop: 12 } },
+          h('div', { style: section },
+            h('div', { style: groupTitle }, 'Language Model Orchestrator'),
+            h('label', null, t('路由策略 ', 'Routing strategy '),
+              h('select', { style: field, value: policy.strategy,
+                onChange: (e: any) => setPolicy({ ...policy, strategy: e.target.value }) },
+                h('option', { value: 'classic' }, t('A · 固定主次（默认）', 'A · Classic (default)')),
+                h('option', { value: 'adaptive' }, t('B · 动态单发', 'B · Adaptive')),
+                h('option', { value: 'resilient' }, t('C · 动态单发与故障接管', 'C · Resilient')),
+                h('option', { value: 'advanced' }, t('D · 受限跨池竞速', 'D · Advanced')))),
+            policy.strategy !== 'classic' && h('div', { style: flow },
+              policyNumber(t('在途预填充上限（Token）', 'Prefill budget (tokens)'), 'prefillLimit', 1),
+              policyNumber(t('任务时限（毫秒）', 'Task deadline (ms)'), 'deadlineMs', 1)),
+            policy.strategy !== 'classic' && h('div', null,
+              h('p', { style: subtle }, t('填写 A 组每任务基线。Token 为 0 时不启用总量控制。任一为 0 时禁用额外尝试。竞速仅用于独立节点上的无工具任务。',
+                'Enter per-task A baselines. Zero tokens disables the total cap. Either zero disables extra attempts. Hedging requires an independent node and a tool-free task.')),
+              h('div', { style: flow },
+                policyNumber(t('基线请求数', 'Baseline requests'), 'baselineRequests'),
+                policyNumber(t('基线 Token 总量', 'Baseline tokens'), 'baselineTokens')))),
           h('div', { style: section },
             h('div', { style: groupTitle }, t('导入已有提供商', 'Import a provider')),
             h('div', { style: flow },
@@ -269,7 +345,11 @@ window.__ModuleLoader__.load({
               })) : h('div', null, h('div', { style: flow },
               input(t('名称', 'Name'), { value: row.name, onChange: (e: any) => editEndpoint(row.id, { name: e.target.value }) }),
               input(t('API 地址', 'API URL'), { value: row.baseURL, size: 40, placeholder: 'http://gateway:4000/v1',
-                onChange: (e: any) => editEndpoint(row.id, { baseURL: e.target.value, found: [], key: '' }) }),
+                onChange: (e: any) => {
+                  editEndpoint(row.id, { baseURL: e.target.value, found: [], key: '', gatewayGroup: undefined,
+                    computeGroup: undefined, independent: false, cancelSafe: false, serverLimitMs: undefined })
+                  setModels((list: any[]) => list.map(m => m.endpoint === row.id ? { ...m, capabilities: undefined } : m))
+                } }),
               h('label', null, t('API 协议 ', 'API protocol '),
                 h('select', { style: field, value: PROTOCOL, onChange: () => {} },
                   h('option', { value: PROTOCOL }, 'OpenAI Chat Completions'))),
@@ -279,12 +359,16 @@ window.__ModuleLoader__.load({
             h('div', { style: flow },
               action(t('获取模型', 'Get models'), () => void discover(row), !row.baseURL),
               action(t('删除 API', 'Remove API'), () => setEndpoints((list: any[]) => list.filter(value => value.id !== row.id)),
-                endpoints.length < 2 || models.some((model: any) => model.endpoint === row.id)))))),
+                endpoints.length < 2 || models.some((model: any) => model.endpoint === row.id)))),
+            policy.strategy !== 'classic' && resourceSettings(row))),
           action(t('手动添加 API', 'Add API manually'), () => setEndpoints((list: any[]) => [...list, endpoint('api-' + crypto.randomUUID().slice(0, 8))]),
             endpoints.length >= 8),
           h('div', { style: section },
             h('div', { style: groupTitle }, t('主次模型', 'Model roles')),
             h('p', { style: subtle }, t('选一个主模型。其余保留的模型作为次模型。', 'Select one lead. The other retained models are workers.')),
+            policy.strategy !== 'classic' && h('p', { style: subtle },
+              t('仅为通过验收的次模型勾选能力。只读步骤可能包含读取、检索等工具及会话上下文，请确认节点有权处理这些数据。',
+                'Enable only validated capabilities. Read-only steps can include file reads, search tools and chat history. Verify data access first.')),
             ...models.map((row: any, index: number) => h('div', { key: index, style: modelLine },
               h('label', null, h('input', { type: 'radio', name: 'lmo-primary', checked: row.master,
                 'aria-label': `${t('设为主模型', 'Set as lead')} ${row.id}`,
@@ -315,6 +399,14 @@ window.__ModuleLoader__.load({
                 ? h('span', { style: subtle }, `${Math.round(row.contextWindow / 1000)}K ${t('上下文', 'context')}`)
                 : input(t('上下文', 'Context'), { type: 'number', min: 4096, value: row.contextWindow,
                   onChange: (e: any) => editModel(index, { contextWindow: Number(e.target.value) }) }),
+              policy.strategy !== 'classic' && !row.master && h('div', { style: flow }, ...CAPABILITIES.map(cap => {
+                const caps = row.capabilities ?? ['analysis', 'code']
+                const caption = { read: t('只读步骤', 'Read-only steps'), analysis: t('分析', 'Analysis'), code: t('补丁', 'Patch') }[cap]
+                return h('label', { key: cap }, h('input', { type: 'checkbox', checked: caps.includes(cap),
+                  'aria-label': `${row.id} ${caption}`, onChange: (e: any) => editModel(index, {
+                    capabilities: e.target.checked ? [...caps, cap] : caps.filter((c: string) => c !== cap),
+                  }) }), caption)
+              })),
               action(t('删除', 'Remove'), () => setModels((list: any[]) => list.filter((_, number) => number !== index)),
                 models.length <= 2 || row.master))),
             action(t('添加模型', 'Add model'), () => setModels((list: any[]) => [...list, modelRow(endpoints[0].id, !list.length)]),
@@ -345,6 +437,7 @@ window.__ModuleLoader__.load({
                 || !Number.isInteger(codeTimeoutMinutes) || codeTimeoutMinutes < 3 || codeTimeoutMinutes > 60
                 || !Number.isInteger(primaryMaxTokens) || primaryMaxTokens < 1024 || primaryMaxTokens > 32768 },
               busy === 'save' ? t('检查连接中…', 'Checking connection…') : t('测试并保存', 'Test and save'))),
+          h(RouterStatus),
           h(Diagnostics),
           message && h('p', { role: 'status' }, message),
           error && h('p', { role: 'alert' }, ({

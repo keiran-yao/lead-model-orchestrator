@@ -12,7 +12,7 @@ function project(t: any, session: string) {
   const usage = (row: any) => row.usage && Object.fromEntries(Object.entries(row.usage)
     .filter(([key, value]) => /Tokens$/.test(key) && typeof value === 'number'))
   return {
-    session, ...fields(t, 'version startedAt turn elapsedMs collectWaitMs workerLeadOverlapMs firstTextMs fallback'),
+    session, ...fields(t, 'version strategy startedAt turn elapsedMs collectWaitMs workerLeadOverlapMs firstTextMs fallback'),
     routing: {
       ...fields(r, 'mode autoRoute parallel adaptive steps entry primary sameEndpoint buffered savedChars compactedRows'),
       workers: r.workers?.filter((w: unknown) => typeof w === 'string'),
