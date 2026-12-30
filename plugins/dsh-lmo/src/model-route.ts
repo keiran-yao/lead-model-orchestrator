@@ -1,3 +1,4 @@
+import { assist } from './engineering.ts'
 import { MODEL, MODEL_LABEL, ROUTE, type Pool } from './config.ts'
 import { Gateway, GatewayError, progressBudget, modelIdFrom, usageFrom, type WireCall, type WireMessage } from './gateway.ts'
 import { fromHarness } from './host-sdk.ts'
@@ -18,7 +19,7 @@ const reportTimeoutMessage = 'LMO report timed out waiting for the first substan
 const reportRepairMs = 15_000
 const reportRepairTokens = 1024
 
-export function harnessMessages(messages: readonly any[], system?: string): WireMessage[] {
+export function harnessMessages(messages: readonly any[], system?: string, context?: Set<WireMessage>): WireMessage[] {
   const result: WireMessage[] = system ? [{ role: 'system', content: system }] : []
   for (const message of messages) {
     const blocks = Array.isArray(message.content) ? message.content : []
@@ -36,7 +37,9 @@ export function harnessMessages(messages: readonly any[], system?: string): Wire
     } else if (message.role === 'tool') {
       result.push({ role: 'tool', content: text, tool_call_id: message.toolCallId })
     } else if (text) {
-      result.push({ role: message.role === 'system' ? 'system' : 'user', content: text })
+      const row: WireMessage = { role: message.role === 'system' ? 'system' : 'user', content: text }
+      if (['runtime-context', 'time-context', 'skill-catalog'].includes(message.source?.kind)) context?.add(row)
+      result.push(row)
     }
   }
   return result
@@ -358,7 +361,13 @@ export class LeadRoute extends LlmAdapter {
     const remaining = deadline - performance.now()
     if (remaining <= 0) throw new LlmError(reportTimeoutMessage, reportTimeoutCode)
     const endpoint = pool.endpoints.find(entry => entry.id === pool.primary.endpoint)!
-    const messages = harnessMessages(options.messages, options.system)
+    const context = new Set<WireMessage>()
+    const messages = harnessMessages(options.messages, options.system, context)
+    if (trace && !job && continuationIndex === undefined) {
+      const errors = new Set<string>(options.messages.filter((m: any) => m.role === 'tool' && m.isError).map((m: any) => m.toolCallId))
+      assist(pool, trace, messages.filter(row => !context.has(row)), this.tasks,
+        !!options.tools?.some((t: any) => t.name === 'lmo_collect'), errors)
+    }
     const tools = job || continuationIndex !== undefined ? undefined : options.tools?.map((entry: any) => ({ type: 'function', function: {
       name: entry.name, description: entry.description, parameters: entry.parameters,
     } }))

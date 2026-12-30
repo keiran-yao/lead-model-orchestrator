@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lead-model-orchestrator"
-version = "1.3.13"
+version = "1.4.4"
 description = "Local DeepSeek and Qwen task orchestration"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -22,6 +22,12 @@ lmo = "lmo.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8,<10", "ruff>=0.11,<1"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/lmo", "/tests", "/skills/master-orchestrator/SKILL.md",
+    "/config/harnesses/codex.toml", "/README.md", "/README.en.md", "/LICENSE", "/pyproject.toml",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lmo"]

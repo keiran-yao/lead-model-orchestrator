@@ -93,11 +93,55 @@ window.__ModuleLoader__.load({
     const endpoint = (id: string) => ({ id, name: id, baseURL: '', protocol: PROTOCOL, key: '', found: [] })
     const modelRow = (endpoint: string, master = false) => ({ endpoint, id: '', contextWindow: 64_000, master })
 
+    function Diagnostics() {
+      const [days, setDays] = useState(7)
+      const [pending, setPending] = useState(false)
+      const [result, setResult] = useState(null as any)
+      const [notice, setNotice] = useState('')
+      async function generate() {
+        setPending(true)
+        setNotice('')
+        setResult(null)
+        try {
+          setResult(await api('diagnostics', { data: { days } }))
+        } catch {
+          setNotice(t('导出失败，请检查插件状态目录的读写权限和可用空间。', 'Export failed. Check permissions and free space.'))
+        } finally { setPending(false) }
+      }
+      async function copyPath() {
+        try {
+          await navigator.clipboard.writeText(result.path)
+          setNotice(t('路径已复制。', 'Path copied.'))
+        } catch { setNotice(t('请选中文件路径并手动复制。', 'Select the file path and copy it manually.')) }
+      }
+      return h('div', { style: section },
+        h('div', { style: header },
+          h('span', { style: groupTitle }, t('诊断日志', 'Diagnostics')),
+          h('div', { style: flow },
+            h('select', { style: field, value: days, disabled: pending, 'aria-label': t('日志范围', 'Date range'),
+              onChange: (e: any) => { setDays(Number(e.target.value)); setResult(null); setNotice('') } },
+              ...[1, 7, 30].map(n => h('option', { key: n, value: n }, t('最近 ' + n + ' 天', 'Last ' + n + ' days')))),
+            h('button', { type: 'button', style: button, disabled: pending, onClick: generate },
+              pending ? t('导出中…', 'Exporting…') : t('导出诊断日志', 'Export diagnostics')))),
+        h('div', { style: subtle }, t('导出已结束轮次的模型、工具名、分流原因和耗时。文件保存在本机，不含对话和工具正文，分享前请检查。',
+          'Exports completed turns locally with model and tool names, routing decisions and timings. Excludes chat and tool text. Review before sharing.')),
+        result && h('div', { role: 'status' },
+          result.count ? t('已导出 ' + result.count + ' 轮。', 'Exported ' + result.count + ' turns.')
+            : t('没有符合条件的已结束轮次。请确认使用 LMO 1.4.x 或扩大范围。', 'No completed LMO 1.4.x turns. Try a wider range.'),
+          result.unreadable > 0 && t('读取失败 ' + result.unreadable + ' 项。', ' Unreadable entries: ' + result.unreadable)),
+        result?.path && h('div', { style: flow },
+          h('input', { style: { ...field, flex: '1 1 220px' }, readOnly: true, value: result.path,
+            'aria-label': t('文件路径', 'File path'), onFocus: (e: any) => e.target.select() }),
+          h('button', { type: 'button', style: button, onClick: copyPath }, t('复制路径', 'Copy path'))),
+        notice && h('div', { role: 'status' }, notice))
+    }
+
     function Settings() {
       const [endpoints, setEndpoints] = useState([endpoint('internal')])
       const [models, setModels] = useState([modelRow('internal', true), modelRow('internal')])
       const [parallel, setParallel] = useState(2)
       const [adaptive, setAdaptive] = useState(true)
+      const [mode, setMode] = useState('balanced')
       const [autoRoute, setAutoRoute] = useState(true)
       const [codeTimeoutMinutes, setCodeTimeoutMinutes] = useState(CODE_TIMEOUT_MINUTES)
       const [primaryMaxTokens, setPrimaryMaxTokens] = useState(PRIMARY_MAX_TOKENS)
@@ -119,6 +163,7 @@ window.__ModuleLoader__.load({
             setModels([{ ...view.pool.primary, master: true }, ...view.pool.workers.map((row: any) => ({ ...row, master: false }))])
             setParallel(view.pool.parallel)
             setAdaptive(view.pool.adaptive !== false)
+            setMode(view.pool.mode ?? 'balanced')
             setAutoRoute(view.pool.autoRoute !== false)
             setCodeTimeoutMinutes(view.pool.codeTimeoutMinutes ?? CODE_TIMEOUT_MINUTES)
             setPrimaryMaxTokens(view.pool.primaryMaxTokens ?? PRIMARY_MAX_TOKENS)
@@ -187,7 +232,7 @@ window.__ModuleLoader__.load({
           const workers = models.filter((row: any) => !row.master).map(({ master, ...row }: any) => row)
           const keys = Object.fromEntries(endpoints.filter((row: any) => row.key).map((row: any) => [row.id, row.key]))
           const pool = { endpoints: endpoints.map(({ key, found, ...row }: any) => row), primary, workers, parallel,
-            adaptive, autoRoute, codeTimeoutMinutes, primaryMaxTokens }
+            adaptive, mode, autoRoute, codeTimeoutMinutes, primaryMaxTokens }
           const result = await api('save', { data: { pool, keys } })
           setKnownKeys(Object.fromEntries(result.pool.endpoints.map((row: any) => [row.id, row.baseURL])))
           setEndpoints((rows: any[]) => rows.map(row => ({ ...row, key: '' })))
@@ -275,9 +320,15 @@ window.__ModuleLoader__.load({
             action(t('添加模型', 'Add model'), () => setModels((list: any[]) => [...list, modelRow(endpoints[0].id, !list.length)]),
               models.length >= 17 || !endpoints.length)),
           h('div', { style: section },
+            h('label', null, t('协作模式', 'Collaboration mode'),
+              h('select', { style: field, value: mode, onChange: (e: any) => setMode(e.target.value) },
+                h('option', { value: 'balanced' }, t('均衡（默认）', 'Balanced (default)')),
+                h('option', { value: 'proactive' }, t('积极', 'Proactive')),
+                h('option', { value: 'conservative' }, t('保守', 'Conservative')),
+                h('option', { value: 'primary' }, t('仅主模型', 'Primary only')))),
             toggle(t('常规任务自动分流', 'Automatic routing'),
-              t('适合的短任务交给次模型，结构清晰的报告先提炼再由主模型核对。',
-                'Use the worker for routine tasks and extract report evidence before lead review.'), autoRoute, setAutoRoute),
+              t('均衡和积极模式会合并同类短输出，交给同端点次模型并行分析，并折叠重复命令结果和进度行。',
+                'Balanced and proactive modes batch short outputs for same-endpoint workers and fold duplicate command results and progress lines.'), autoRoute, setAutoRoute),
             toggle(t('自适应调度', 'Adaptive scheduling'),
               t('按负载与限流情况调整次模型并发。', 'Adjust worker concurrency based on load and rate limits.'), adaptive, setAdaptive)),
           h('div', { style: header },
@@ -294,6 +345,7 @@ window.__ModuleLoader__.load({
                 || !Number.isInteger(codeTimeoutMinutes) || codeTimeoutMinutes < 3 || codeTimeoutMinutes > 60
                 || !Number.isInteger(primaryMaxTokens) || primaryMaxTokens < 1024 || primaryMaxTokens > 32768 },
               busy === 'save' ? t('检查连接中…', 'Checking connection…') : t('测试并保存', 'Test and save'))),
+          h(Diagnostics),
           message && h('p', { role: 'status' }, message),
           error && h('p', { role: 'alert' }, ({
             LMO_IMPORT_REFRESH_REQUIRED: t('提供商地址已变更或来源不可用。请重新导入。', 'The source moved or is unavailable. Import it again.'),
@@ -326,26 +378,29 @@ window.__ModuleLoader__.load({
           h('ul', null, audit.claims.map(claim => h('li', { key: claim }, claim)))) : null)
     }
 
-    function TurnModel({ sessionId, turn }: any) {
+    function TurnModel({ sessionId, turn, seq }: any) {
       const [trace, setTrace] = useState<any>(null)
       const number = turn?.turn
+      // DSH mounts the tail while a turn is still running. History is published on turn/end.
+      const open = turn?.status === 'open' && !turn?.end
+      const closingSeq = open ? undefined : turn?.end?.seq ?? seq
       useEffect(() => {
         setTrace(null)
-        if (!sessionId || !Number.isSafeInteger(number)) return
+        if (open || !sessionId || !Number.isSafeInteger(number)) return
         const abort = new AbortController()
         let retry: ReturnType<typeof setTimeout> | undefined
         const load = async (remaining: number) => {
           try {
             const result = await api('turn', { session: sessionId, turn: number, signal: abort.signal })
             if (abort.signal.aborted) return
-            if (result.trace) setTrace(result.trace)
-            else if (remaining > 0) retry = setTimeout(() => void load(remaining - 1), 750)
-          } catch {}
+            if (result.trace) { setTrace({ ...result.trace, sessionId }); return }
+          } catch { /* A transient host error can coincide with turn completion. */ }
+          if (!abort.signal.aborted && remaining > 0) retry = setTimeout(() => void load(remaining - 1), 750)
         }
         void load(4)
         return () => { abort.abort(); clearTimeout(retry) }
-      }, [sessionId, number])
-      if (!trace || trace.turn !== number) return null
+      }, [sessionId, number, open, closingSeq])
+      if (open || !trace || trace.sessionId !== sessionId || trace.turn !== number) return null
       const attempt = trace.attempts?.findLast((row: any) => !['report-prep', 'report-hedge'].includes(row.phase))
       const hit = attempt?.usage?.cacheReadTokens
       const prompt = (attempt?.usage?.inputTokens ?? 0) + (hit ?? 0) + (attempt?.usage?.cacheWriteTokens ?? 0)
@@ -485,7 +540,7 @@ window.__ModuleLoader__.load({
           name: 'settings.models.footer', id: 'lmo-settings', order: 30,
         }, Settings))
         ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
-          name: 'conversation.chat.turnTail', id: 'lmo-turn-model',
+          name: 'conversation.chat.turnTail', id: 'lmo-turn-model', inject: (sessionId: string) => ({ sessionId }),
         }, TurnModel))
         ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
           name: 'conversation.input.right', id: 'lmo-active-models',

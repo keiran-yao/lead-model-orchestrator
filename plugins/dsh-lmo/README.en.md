@@ -2,14 +2,14 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-Select **LMO-1.3** in the Harness model selector to keep native streaming with a lead model. The lead can delegate independent tasks to worker models, read and review their results, and complete the delivery. The plugin targets Windows desktop `0.2.2-rc.5` and uses OpenAI Chat Completions.
+Select **LMO-1.4** in the Harness model selector to keep native streaming with a lead model. The lead can delegate independent tasks to worker models, read and review their results, and complete the delivery. The plugin targets Windows desktop `0.3.0-rc.2` and uses OpenAI Chat Completions.
 
 ## Installation and setup
 
-1. Download `dsh-lmo-1.3.13.tgz` from the [LMO 1.3.13 Release](https://github.com/yaoqinran/lead-model-orchestrator/releases/tag/v1.3.13). Copy it to your intranet computer for offline use. In Harness, open Plugins → Add plugin, enter the archive's full path, and install it. Enable it immediately to use it in the current window. After updating an installed plugin through the CLI, refresh the desktop Plugins page and confirm the running version in its details.
+1. Copy `dsh-lmo-1.4.4.tgz` from the offline bundle. In Harness, open Plugins → Add plugin, enter the archive's full path, and install it. Enable it immediately to use it in the current window. After updating an installed plugin through the CLI, refresh the desktop Plugins page and confirm the running version in its details.
 2. Open Settings → Models → LMO (模型协作). To reuse an existing `local-model` provider, select it under the existing-provider import option and import its models. This reuses its Chat Completions URL, model catalog, and Harness credentials. Import again if its URL or catalog changes. You can also add APIs manually: enter the URL including its `/v1` or equivalent prefix and API key, then fetch models or enter their IDs. One configuration can include multiple APIs.
 3. Select exactly one lead model and at least one worker. Example intranet IDs are `DeepSeek-V4.1-Flash` for the lead and `qwen38-fp8` for the worker. Start with worker concurrency 2. Choose Test and save: the lead performs a streaming tool round trip, and workers perform a generation check. The Harness credential service stores keys.
-4. Open a new conversation and select **LMO-1.3** below the input. Select another model to leave LMO routing for that turn. Disable or uninstall LMO on the Plugins page to stop the plugin.
+4. Open a new conversation and select **LMO-1.4** below the input. Select another model to leave LMO routing for that turn. Disable or uninstall LMO on the Plugins page to stop the plugin.
 
 Installing the plugin does not require Python. Maintainers need Node.js 24 and npm. Run the following commands from the plugin directory. Archives are written to the repository's `.lmo` directory. The runtime package has no third-party npm dependencies.
 
@@ -22,6 +22,14 @@ npm run package
 ```
 
 See the [repository English README](https://github.com/yaoqinran/lead-model-orchestrator/blob/main/README.en.md) for public GitHub installation and build-approval instructions. The package is not published to npm and cannot be downloaded directly by its npm package name. Source is licensed under [MIT](https://github.com/yaoqinran/lead-model-orchestrator/blob/main/LICENSE).
+
+Select 1, 7 or 30 days at the bottom of model settings and click Export diagnostics. Copy the path to locate the local JSON.
+
+## Engineering collaboration
+
+Version 1.4.4 batches short results by category and folds identical command outputs and repeated progress lines in the lead request only. Conservative mode disables both. The declared DSH range allows 0.x updates from 0.2.2-rc.5 onward. Future SDK changes may require additional testing.
+
+In 1.4.4, balanced mode reuses available worker slots without a cumulative turn quota on workers sharing the lead endpoint when automatic routing is enabled. Proactive halves the thresholds. When all slots are busy, the lead keeps the output and the next new result is evaluated independently. Conservative keeps the previous routing behavior. Primary only disables delegation. Sensitive text filters are best effort. The lead keeps the tool output and continues while workers run. Drafts return on later tool steps or via lmo_collect. The offline bundle includes Export-LmoDiagnostics.ps1 for turn diagnostics.
 
 ## Conversation example
 
@@ -106,7 +114,7 @@ Before writing, LMO saves original file contents and the new-file list in the Ha
 
 Use the same machine, model gateway, arrival rate, and sanitized tasks for the ordinary lead model and LMO. Judge deliveries against the same criteria, then record time to first token, accepted-delivery p95, accepted deliveries per minute, lead-model tokens, and 429 counts. Report shared quota or inference-resource results separately. The pilot target is at least a 20% reduction in accepted-delivery p95 or a 20% increase in accepted deliveries per minute, with the other metric maintained and all critical checks passing. A single functional conversation supports integration testing.
 
-You can replay with Harness `0.2.2-rc.5` headless mode. Install the plugin in an independent `DSH_HOME` and prepare two local configurations, pointing `agent-default-model` to the ordinary provider's lead model and `lmo/lmo`, respectively. Use the same lead model and inference settings. Store local credentials in the test configuration's credential service and re-enable the `credentials` entry in the overlay; headless disables it by default.
+You can replay with Harness `0.3.0-rc.2` headless mode. Install the plugin in an independent `DSH_HOME` and prepare two local configurations, pointing `agent-default-model` to the ordinary provider's lead model and `lmo/lmo`, respectively. Use the same lead model and inference settings. Store local credentials in the test configuration's credential service and re-enable the `credentials` entry in the overlay; headless disables it by default.
 
 ```powershell
 node bench/pilot.mjs <dsh-bin.js> <primary-patch.yml> <lmo-patch.yml> 1 25000 > pilot.json

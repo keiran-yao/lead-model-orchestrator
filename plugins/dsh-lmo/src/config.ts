@@ -10,7 +10,8 @@ export type Model = { id: string; endpoint: string; contextWindow: number }
 export type Endpoint = { id: string; name: string; baseURL: string; protocol: typeof PROTOCOL; provider?: string }
 export const CODE_TIMEOUT_MINUTES = 15
 export const PRIMARY_MAX_TOKENS = 16_384
-export type Pool = { endpoints: Endpoint[]; primary: Model; workers: Model[]; parallel: number; adaptive: boolean; autoRoute: boolean
+export type Mode = 'balanced' | 'proactive' | 'conservative' | 'primary'
+export type Pool = { mode: Mode; endpoints: Endpoint[]; primary: Model; workers: Model[]; parallel: number; adaptive: boolean; autoRoute: boolean
   codeTimeoutMinutes: number; primaryMaxTokens: number }
 
 export function asObject(input: unknown): Record<string, unknown> {
@@ -76,6 +77,10 @@ export function parsePool(input: unknown): Pool {
   if (typeof parallel !== 'number' || !Number.isInteger(parallel) || parallel < 1 || parallel > 4) {
     throw new Error('Concurrency must be between 1 and 4')
   }
+  const mode = value.mode ?? 'balanced'
+  if (mode !== 'balanced' && mode !== 'proactive' && mode !== 'conservative' && mode !== 'primary') {
+    throw new Error('Invalid collaboration mode')
+  }
   const autoRoute = value.autoRoute ?? true
   if (typeof autoRoute !== 'boolean') throw new Error('Invalid automatic routing setting')
   const adaptive = value.adaptive ?? true
@@ -88,7 +93,7 @@ export function parsePool(input: unknown): Pool {
   if (typeof primaryMaxTokens !== 'number' || !Number.isInteger(primaryMaxTokens) || primaryMaxTokens < 1024 || primaryMaxTokens > 32_768) {
     throw new Error('Invalid primary output token limit. Use 1024 to 32768.')
   }
-  return { endpoints, primary, workers, parallel, adaptive, autoRoute, codeTimeoutMinutes, primaryMaxTokens }
+  return { mode, endpoints, primary, workers, parallel, adaptive, autoRoute, codeTimeoutMinutes, primaryMaxTokens }
 }
 
 export function importableProvider(id: string, displayName: string, value: unknown) {

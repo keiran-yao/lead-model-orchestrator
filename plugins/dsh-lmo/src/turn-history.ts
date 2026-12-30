@@ -1,3 +1,5 @@
+import manifest from '../package.json' with { type: 'json' }
+import type { Routing } from './engineering.ts'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
@@ -21,6 +23,10 @@ export type ModelAttempt = {
 }
 
 export type TurnTrace = Turn & {
+  off?: boolean
+  preview?: boolean
+  routing?: Routing
+  collectWaitMs?: number
   startedAt: number
   input?: string
   firstSubstantiveMs?: number
@@ -32,6 +38,26 @@ export type TurnTrace = Turn & {
   fallback?: string
   collected?: boolean
   attempts: ModelAttempt[]
+}
+
+// Union intersections so two workers running together count only once.
+export function overlap(attempts: ModelAttempt[], workers: ReturnType<Tasks['timing']>['workers']) {
+  const intervals: number[][] = []
+  for (const w of workers) {
+    if (w.startedAt == null || w.finishedAt == null) continue
+    for (const [start, end] of w.spans ?? [[w.startedAt, w.finishedAt]]) for (const a of attempts) {
+      if (!['primary', 'after-collect', 'final-resume'].includes(a.phase)) continue
+      const lo = Math.max(a.startedAt, start)
+      const hi = Math.min(a.startedAt + a.elapsedMs, end)
+      if (hi > lo) intervals.push([lo, hi])
+    }
+  }
+  let sum = 0, end = 0
+  for (const [lo, hi] of intervals.sort((a, b) => a[0] - b[0])) {
+    sum += Math.max(0, hi - Math.max(end, lo))
+    end = Math.max(end, hi)
+  }
+  return sum
 }
 
 export class TurnHistory {
@@ -48,12 +74,15 @@ export class TurnHistory {
     if (!trace.attempts.length && !modelCalls?.length) return
     const firstText = trace.attempts.filter(row => row.firstTextMs !== undefined && row.error !== 'LMO_REPORT_REPLACED')
       .map(row => row.startedAt + row.firstTextMs!)
-    const data = { turn: trace.turn, fallback: trace.fallback, reportOutcome: trace.reportOutcome, attempts: trace.attempts.slice(),
+    const timing = tasks.timing(trace.session, trace.turn)
+    const data = { version: manifest.version, startedAt: trace.startedAt, routing: trace.routing,
+      collectWaitMs: trace.collectWaitMs ?? 0, workerLeadOverlapMs: overlap(trace.attempts, timing.workers ?? []),
+      turn: trace.turn, fallback: trace.fallback, reportOutcome: trace.reportOutcome, attempts: trace.attempts.slice(),
       elapsedMs: Date.now() - trace.startedAt,
       modelCalls, reportQuality: trace.reportQuality,
       firstSubstantiveMs: trace.firstSubstantiveMs,
       firstTextMs: firstText.length ? Math.max(0, Math.min(...firstText) - trace.startedAt) : undefined,
-      ...tasks.timing(trace.session, trace.turn) }
+      ...timing }
     const path = this.path(trace.session, trace.turn)
     const prior = this.saving.get(path)
     const write = (prior?.write.catch(() => {}) ?? Promise.resolve()).then(async () => {

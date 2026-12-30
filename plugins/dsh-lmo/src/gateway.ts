@@ -38,7 +38,8 @@ export function progressBudget(parent?: AbortSignal, idleMs = 120_000, totalMs =
 }
 
 export class Gateway {
-  constructor(private readonly credential: Credentials, private readonly fetcher: typeof fetch = fetch) {}
+  constructor(private readonly credential: Credentials, private readonly fetcher: typeof fetch = fetch,
+    private readonly attribution: () => Record<string, string> = () => ({})) {}
 
   async request(endpoint: Endpoint, route: string, signal: AbortSignal, payload?: object, draftKey?: string, onDispatch?: () => void) {
     if (endpoint.protocol !== PROTOCOL) throw new GatewayError('UNSUPPORTED_PROTOCOL')
@@ -51,7 +52,7 @@ export class Gateway {
       onDispatch?.()
       reply = await this.fetcher(endpoint.baseURL + route, {
         method: payload ? 'POST' : 'GET', redirect: 'error', signal,
-        headers: { Authorization: `Bearer ${key}`, ...(payload ? { 'Content-Type': 'application/json' } : {}) },
+        headers: { ...this.attribution(), Authorization: `Bearer ${key}`, ...(payload ? { 'Content-Type': 'application/json' } : {}) },
         body,
       })
     } catch (error) {
