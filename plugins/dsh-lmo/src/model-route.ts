@@ -418,8 +418,9 @@ export class LeadRoute extends LlmAdapter {
       yield* this.attempt(pool, options, payload, remaining, trace, undefined, undefined, undefined, step)
       return
     }
-    const preferWorker = step === 'tool-field' || step === 'tool-analysis'
-      || (!tools?.length && (step === 'extract' || step === 'analysis'))
+    // The shared worker has a higher long-input prefill cost. For tool
+    // continuations and analysis, switch only on health or measured speed.
+    const preferWorker = !tools?.length && step === 'extract' && prefillCost(payload) < 4096
     const selected = this.gateway.select(pool, { ...payload, preferWorker, remainingMs: left() }, 'read')
     const endpoint = (model: Model) => pool.endpoints.find(e => e.id === model.endpoint)!
     const branch = (model: Model, phase: ModelAttempt['phase']) => (signal: AbortSignal) => {

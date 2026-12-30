@@ -308,6 +308,10 @@ test('post-read handoff preserves tool IDs, removes private reasoning and refuse
   const run = (tool: string) => Array.fromAsync(route.stream({ provider: 'lmo', model: 'lmo', sessionId: 's',
     signal, messages, tools: [{ name: tool, parameters: {} }] }))
   await run('read')
+  assert.equal(bodies.pop().model, 'lead')
+  // Only a degraded lead or measured advantage should move a continuation.
+  const held = await Promise.all([1, 2].map(() => gateway.router.acquire(policy.endpoints[0], payload, signal)))
+  await run('read')
   assert.equal(bodies[0].model, 'qwen38-fp8')
   assert.equal(bodies[0].chat_template_kwargs.enable_thinking, false)
   assert.equal(bodies[0].messages[1].reasoning_content, undefined)
@@ -315,6 +319,7 @@ test('post-read handoff preserves tool IDs, removes private reasoning and refuse
   messages[0].content[0].text = '分析请求等待时序'
   await run('read')
   assert.equal(bodies[1].chat_template_kwargs.enable_thinking, true)
+  held.forEach(p => gateway.router.finish(p))
   await run('shell')
   assert.equal(bodies[2].model, 'lead')
   assert.equal(bodies[2].messages[1].reasoning_content, 'private')
@@ -402,4 +407,33 @@ test('code review stays on the lead when read is the only substitute qualificati
     messages: [{ role: 'user', content: [{ type: 'text', text: '代码审查并分析边界条件' }] }], tools: [] }))
   assert.equal(trace.attempts[0].step, 'review')
   assert.equal(trace.attempts[0].requestedModel, 'lead')
+})
+
+test('only small extraction prefers a worker without health evidence. Slow read calls move follow-up without replay', async () => {
+  const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], id: 'qwen38-fp8' }] })
+  const sent: any[] = []
+  const gateway = new Gateway(async () => 'test', async (_, init) => {
+    sent.push(JSON.parse(String(init?.body)))
+    return new Response('data: ' + JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }) + '\n\n')
+  })
+  gateway.configure(policy)
+  const trace: TurnTrace = { session: 'step', turn: 1, startedAt: Date.now(), signal, attempts: [], include: new Set() }
+  const route = new LeadRoute(() => policy, gateway, {} as any, () => trace)
+  const user = (text: string) => ({ role: 'user', content: [{ type: 'text', text }] })
+  const run = (messages: any[], tools: any[] = []) => Array.fromAsync(route.stream({
+    provider: 'lmo', model: 'lmo', sessionId: trace.session, signal, messages, tools }))
+  await run([user('提取编号：T91')])
+  await run([user('提取编号：' + 'x'.repeat(5000))])
+  await run([user('分析请求耗时')])
+  const permit = await gateway.router.acquire(policy.endpoints[0], payload, signal, 'read')
+  gateway.router.dispatch(permit)
+  permit!.started! -= 6000
+  gateway.router.packet(permit, { choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] })
+  gateway.router.finish(permit)
+  await run([user('读取后只返回status值'),
+    { role: 'assistant', content: [{ type: 'tool-call', name: 'read', id: 'x', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'x', content: [{ type: 'text', text: '{"status":"ok"}' }] }], [{ name: 'read' }])
+  assert.deepEqual(sent.map(b => b.model), ['qwen38-fp8', 'lead', 'lead', 'qwen38-fp8'])
+  assert.equal(sent[3].chat_template_kwargs.enable_thinking, false)
+  assert.equal(sent[3].messages.at(-1).tool_call_id, 'x')
 })
