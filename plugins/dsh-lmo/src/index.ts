@@ -164,7 +164,7 @@ export function apply(ctx: any, config: any) {
   }
   const gateway = new Gateway(credential, fetch, attributionHeaders, directory)
   // Configuration probes are user-triggered, not part of an active task's ledger.
-  const probe = new Gateway(credential, fetch, attributionHeaders)
+  const probe = new Gateway(credential, fetch, attributionHeaders, directory)
   const activeTurns = new Map<string, TurnTrace & { force: boolean; off: boolean; preview: boolean; pressure: boolean }>()
   const turnStarts = new Map<string, { turn: number; at: number }>()
   const beginTurn = (pool: Pool, session: string, turn: number) => {

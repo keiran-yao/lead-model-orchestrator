@@ -1,0 +1,19 @@
+[
+  {"id": "E3-P01", "events": [{"kind": "sse_delta", "deltaKind": "text", "value": "ok"}, {"kind": "sse_finish", "finishReason": "stop"}], "sends": 1, "published": 0, "held": false},
+  {"id": "E3-F02", "events": [{"kind": "stream_fault", "fault": "eof_disconnect"}], "sends": 1, "published": 0, "held": true},
+  {"id": "E3-F03", "events": [{"kind": "sse_delta", "deltaKind": "reasoning", "value": "synthetic"}, {"kind": "stream_fault", "fault": "eof_disconnect"}], "sends": 1, "published": 0, "held": true},
+  {"id": "E3-F04", "events": [{"kind": "sse_delta", "deltaKind": "text", "value": "partial"}, {"kind": "stream_fault", "fault": "eof_disconnect"}], "sends": 1, "published": 0, "held": true},
+  {"id": "E3-F12", "events": [{"kind": "sse_delta", "deltaKind": "tool_call", "value": {"index": 0, "id": "tool-1", "name": "read", "arguments": "{\"path\":\"fixture.txt\"}"}}, {"kind": "sse_delta", "deltaKind": "tool_call", "value": {"index": 1, "id": "tool-1", "name": "read", "arguments": "{\"path\":\"fixture.txt\"}"}}, {"kind": "sse_finish", "finishReason": "tool_calls"}], "sends": 1, "published": 0, "held": false},
+  {"id": "E3-F14", "events": [{"kind": "sse_delta", "deltaKind": "tool_call", "value": {"index": 0, "id": "", "name": "read", "arguments": "{\"path\":"}}, {"kind": "sse_finish", "finishReason": "tool_calls"}], "sends": 1, "published": 0, "held": false},
+  {"id": "E3-F15", "events": [{"kind": "sse_delta", "deltaKind": "text", "value": "partial"}, {"kind": "sse_finish", "finishReason": "length"}], "sends": 1, "published": 0, "held": false},
+  {"id": "E3-F16", "events": [{"kind": "sse_delta", "deltaKind": "tool_call", "value": {"index": 0, "id": "tool-1", "name": "read", "arguments": "{\"path\":"}}, {"kind": "sse_finish", "finishReason": "length"}], "sends": 1, "published": 0, "held": false},
+  {"id": "E3-F17", "events": [{"kind": "sse_delta", "deltaKind": "text", "value": "ok"}, {"kind": "sse_finish", "finishReason": "stop"}, {"kind": "stream_fault", "fault": "malformed_stream_after_finish"}], "sends": 1, "published": 0, "held": true},
+  {"id": "E3-F19", "events": [{"kind": "sse_delta", "deltaKind": "text", "value": "partial"}, {"kind": "stream_fault", "fault": "embedded_error_claim_http400"}], "sends": 1, "published": 0, "held": true},
+  {"id": "E3-F20", "events": [{"kind": "mock_http_refusal", "httpStatus": 401}], "sends": 1, "published": 0, "held": false},
+  {"id": "E3-F21", "events": [{"kind": "mock_http_refusal", "httpStatus": 503}], "sends": 1, "published": 0, "held": true},
+  {"id": "E3-F28", "events": [{"kind": "mock_http_refusal", "httpStatus": 429}], "sends": 1, "published": 0, "held": true},
+  {"id": "E3-F29", "events": [{"kind": "mock_http_refusal", "httpStatus": 408}], "sends": 1, "published": 0, "held": true},
+  {"id": "E3-F31", "events": [{"kind": "sse_delta", "deltaKind": "tool_call", "value": {"index": 0, "id": "tool-1", "name": "read", "arguments": "{\"path\":"}}, {"kind": "sse_finish", "finishReason": "tool_calls"}], "sends": 1, "published": 0, "held": false},
+  {"id": "E3-F32", "events": [{"kind": "sse_delta", "deltaKind": "tool_call", "value": {"index": 0, "name": "read", "arguments": "{\"path\":\"fixture.txt\"}"}}, {"kind": "sse_finish", "finishReason": "tool_calls"}], "sends": 1, "published": 0, "held": false},
+  {"id": "E3-F33", "events": [{"kind": "sse_delta", "deltaKind": "tool_call", "value": {"index": 0, "id": "tool-1", "name": "read", "arguments": "{\"path\":"}}, {"kind": "stream_fault", "fault": "eof_disconnect"}], "sends": 1, "published": 0, "held": true}
+]

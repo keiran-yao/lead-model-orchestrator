@@ -505,9 +505,10 @@ export class Tasks {
       if (!active.has(entry.status)) return
       this.finishAttempt(entry)
       const cancelled = entry.abort.signal.aborted || entry.owner.signal.aborted
-      const temporary = error instanceof GatewayError && error.retryable || signal.aborted
+      const unknown = error instanceof GatewayError && error.code === 'LMO_UPSTREAM_UNKNOWN'
+      const temporary = !unknown && (error instanceof GatewayError && error.retryable || signal.aborted)
       const deadlineReached = budget.expired() || Date.now() >= entry.deadline
-      const code = deadlineReached ? 'DEADLINE' : budget.timedOut() ? 'WORKER_STALLED'
+      const code = unknown ? 'LMO_UPSTREAM_UNKNOWN' : deadlineReached ? 'DEADLINE' : budget.timedOut() ? 'WORKER_STALLED'
         : error instanceof GatewayError ? error.code
         : typeof error?.message === 'string' && /^LMO_[A-Z_]+(?:: .+)?$/.test(error.message) ? error.message : 'WORKER_FAILED'
       if (!cancelled && code === 'RATE_LIMIT') entry.rateLimits = (entry.rateLimits ?? 0) + 1

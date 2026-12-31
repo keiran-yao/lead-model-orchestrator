@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import wireCases from './e3-wire.json' with { type: 'json' }
 import { registerHooks } from 'node:module'
 import { test } from 'node:test'
 import { Gateway } from '../src/gateway.ts'
@@ -10,7 +11,7 @@ import type { TurnTrace } from '../src/turn-history.ts'
 const sdk = 'data:text/javascript,' + encodeURIComponent(`
   export class LlmAdapter {}
   export class LlmError extends Error {
-    constructor(message, code) { super(message); this.code = code }
+    constructor(message, code, options = {}) { super(message); this.code = code; this.failure = Object.freeze({message, code, ...options}) }
   }
   export const resolveRetryPolicy = value => value
 `)
@@ -52,6 +53,8 @@ test('legacy settings default to classic. Reject invalid limits and fake isolati
   assert.deepEqual(parsePool(JSON.parse(JSON.stringify(pool))), pool)
   for (const patch of [{ strategy: 'random' }, { deadlineMs: -1 }, { prefillLimit: 0 },
     { endpoints: [base.endpoints[0], { ...base.endpoints[1], baseURL: base.endpoints[0].baseURL }] },
+    { workers: [{ ...base.workers[0], verifiedToolHistory: 'true' }] },
+    { endpoints: [{ ...base.endpoints[0], verified429Refusal: 'yes' }, base.endpoints[1]] },
     { workers: [{ ...base.workers[0], capabilities: ['write'] }] }]) {
     assert.throws(() => parsePool({ ...base, ...patch }))
   }
@@ -99,9 +102,10 @@ test('read step moves to a qualified independent node. Writes and private reason
   assert.equal(portable([{ role: 'tool', content: 'unpaired' }]), false)
 })
 
-test('429 before commitment can fail over once to independent read worker. Credits persist', async t => {
+test('verified 429 before commitment can fail over once to independent read worker. Credits persist', async t => {
   const dir = await temp(t)
-  const policy = parsePool({ ...base, strategy: 'resilient', baselineTokens: 500000, baselineRequests: 50 })
+  const policy = parsePool({ ...base, strategy: 'resilient', baselineTokens: 500000, baselineRequests: 50,
+    endpoints: [{ ...base.endpoints[0], verified429Refusal: true }, base.endpoints[1]] })
   const calls: string[] = []
   const gateway = new Gateway(async () => 'test', async (_, init) => {
     const model = JSON.parse(String(init?.body)).model
@@ -137,7 +141,9 @@ test('quarantine unknown transport outcomes and refuse overspending after restar
   const restarted = new Router(dir)
   restarted.configure(budget)
   restarted.beginTurn(budget, 'turn')
-  await assert.rejects(restarted.acquire(pool.endpoints[0], payload, signal), /TOKEN_LIMIT/)
+  await assert.rejects(restarted.acquire(pool.endpoints[0], payload, signal), /QUARANTINED/)
+  assert.equal(JSON.parse(await (await import('node:fs/promises')).readFile(join(dir, 'routing-tokens.json'), 'utf8')).balance,
+    525 - prefillCost(payload) - payload.max_tokens)
 })
 
 test('hedge cannot leak partial invalid output, and a committed stream cannot replay', async () => {
@@ -254,12 +260,15 @@ test('unknown write outcome freezes further changes in that workspace', async t 
   await assert.rejects(readFile(join(root, 'new.txt')), { code: 'ENOENT' })
 })
 
-test('resilient read can transfer only after the configured server bound, before first output', async t => {
+test('server deadline alone never authorizes a retry on another endpoint', async t => {
   const dir = await temp(t)
   const policy = parsePool({ ...base, strategy: 'resilient', baselineTokens: 500000, baselineRequests: 50,
     endpoints: [{ ...base.endpoints[0], serverLimitMs: 1000 }, base.endpoints[1]] })
+  const sent: string[] = []
   const gateway = new Gateway(async () => 'test', async (_, init) => {
-    if (JSON.parse(String(init?.body)).model === 'lead') return new Promise<Response>((_, reject) => {
+    const model = JSON.parse(String(init?.body)).model
+    sent.push(model)
+    if (model === 'lead') return new Promise<Response>((_, reject) => {
       init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true })
     })
     return new Response('data: ' + JSON.stringify({ choices: [{ delta: { content: 'accepted' }, finish_reason: 'stop' }] }) + '\n\n')
@@ -268,9 +277,10 @@ test('resilient read can transfer only after the configured server bound, before
   gateway.beginTurn(policy, 'turn')
   const trace: TurnTrace = { session: 's', turn: 1, startedAt: Date.now(), attempts: [], signal, include: new Set() }
   const route = new LeadRoute(() => policy, gateway, {} as any, () => trace, undefined, undefined, dir)
-  await Array.fromAsync(route.stream({ provider: 'lmo', model: 'lmo', sessionId: 's', messages: [], signal }))
-  assert.deepEqual(trace.attempts.map(a => a.error), ['LMO_SERVER_LIMIT', undefined])
-  assert.equal(trace.attempts[1].requestedModel, 'local')
+  await assert.rejects(Array.fromAsync(route.stream({ provider: 'lmo', model: 'lmo', sessionId: 's', messages: [], signal })), { code: 'LMO_UPSTREAM_UNKNOWN' })
+  assert.deepEqual(trace.attempts.map(a => [a.error, a.outcome]), [['LMO_UPSTREAM_UNKNOWN', 'unknown']])
+  assert.deepEqual(sent, ['lead'])
+  assert.equal(gateway.stats().quarantined, 1)
 })
 
 test('healthy primary stays preferred and worker reasoning remains task-specific', async () => {
@@ -291,7 +301,7 @@ test('healthy primary stays preferred and worker reasoning remains task-specific
 
 test('post-read handoff preserves tool IDs, removes private reasoning and refuses write tools', async () => {
   const bodies: any[] = []
-  const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], id: 'qwen38-fp8' }] })
+  const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], verifiedToolHistory: true, id: 'qwen38-fp8' }] })
   const gateway = new Gateway(async () => 'test', async (_, init) => {
     bodies.push(JSON.parse(String(init?.body)))
     return new Response('data: ' + JSON.stringify({ choices: [{ delta: { content: 'OK' }, finish_reason: 'stop' }] }) + '\n\n')
@@ -324,9 +334,8 @@ test('post-read handoff preserves tool IDs, removes private reasoning and refuse
   assert.equal(bodies[2].model, 'lead')
   assert.equal(bodies[2].messages[1].reasoning_content, 'private')
   messages[2].toolCallId = 'bad'
-  await run('read')
-  assert.equal(bodies[3].model, 'lead')
-  assert.equal(bodies.length, 4)
+  await assert.rejects(run('read'), /Unpaired tool history/)
+  assert.equal(bodies.length, 3)
 })
 
 test('one severe first-generation delay steers the next eligible call without parallel retries', async () => {
@@ -387,7 +396,7 @@ test('the metered worker path preserves Qwen thinking for analysis and Classic k
   const owner = { session: 'worker-test', turn: 1, signal, include: new Set<string>() }
   try {
     for (const [strategy, objective] of [['adaptive', '计算时序差异'], ['adaptive', '提取编号：A1'], ['classic', '分析原因']]) {
-      const policy = parsePool({ ...base, strategy, workers: [{ ...base.workers[0], id: 'qwen38-fp8' }] })
+      const policy = parsePool({ ...base, strategy, workers: [{ ...base.workers[0], verifiedToolHistory: true, id: 'qwen38-fp8' }] })
       gateway.configure(policy)
       const [task] = tasks.dispatch(owner, strategy + objective, [{ kind: 'analysis', objective, input: 'sample' }], policy)
       await tasks.collect(owner, [task!.id], signal, true, false)
@@ -410,7 +419,7 @@ test('code review stays on the lead when read is the only substitute qualificati
 })
 
 test('healthy primary handles small extraction; slow read calls move follow-up without replay', async () => {
-  const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], id: 'qwen38-fp8' }] })
+  const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], verifiedToolHistory: true, id: 'qwen38-fp8' }] })
   const sent: any[] = []
   const gateway = new Gateway(async () => 'test', async (_, init) => {
     sent.push(JSON.parse(String(init?.body)))
@@ -455,7 +464,7 @@ test('host permission must be positively resolved and cannot be inferred from te
 })
 
 test('verified read-only host: healthy primary keeps full tools; slow primary moves only the allowed read continuation', async () => {
-  const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], id: 'qwen38-fp8' }] })
+  const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], verifiedToolHistory: true, id: 'qwen38-fp8' }] })
   const sent: any[] = []
   let unexpected = false
   const gateway = new Gateway(async () => 'test', async (_, init) => {
@@ -536,4 +545,330 @@ test('code review remains primary qualified even after a read result', async () 
   assert.equal(classifyRead([{ role: 'user', content: '代码审查并定位越界问题' },
     { role: 'assistant', content: null, tool_calls: [{ id: 's', type: 'function', function: { name: 'read', arguments: '{}' } }] },
     { role: 'tool', tool_call_id: 's', content: 'code' }, { role: 'system', content: 'runtime' }]), 'review')
+})
+
+test('adapter-rejected terminal is not a healthy read sample; next safe request chooses another model', async () => {
+  const policy = parsePool({ ...base, strategy: 'adaptive' })
+  const sent: string[] = []
+  const gateway = new Gateway(async () => 'test', async (_, init) => {
+    const { model } = JSON.parse(String(init?.body))
+    sent.push(model)
+    return new Response('data: ' + JSON.stringify({ model, choices: [{
+      delta: { content: model === 'lead' ? 'partial' : 'OK' },
+      finish_reason: model === 'lead' ? 'length' : 'stop',
+    }] }) + '\n\n')
+  })
+  gateway.configure(policy)
+  const trace: TurnTrace = { session: 'terminal-health', turn: 1, startedAt: Date.now(), signal, attempts: [], include: new Set() }
+  const route = new LeadRoute(() => policy, gateway, {} as any, () => trace)
+  const run = () => Array.fromAsync(route.stream({ provider: 'lmo', model: 'lmo', sessionId: trace.session, signal,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Extract ID: T91' }] }], tools: [] }))
+  await assert.rejects(run())
+  assert.equal(trace.attempts[0].phase, 'read-route')
+  assert.equal(trace.attempts[0].error, 'BAD_OUTPUT')
+  assert.equal(gateway.router.stats().routes.find(row => row.model === 'lead')?.samples, 0)
+  assert.equal(gateway.stats().active, 0)
+  assert.equal(gateway.stats().quarantined, 0)
+  const chunks = await run()
+  assert.deepEqual(sent, ['lead', 'local'])
+  assert.equal(chunks.filter(chunk => chunk.type === 'finish').length, 1)
+})
+
+test('invalid routed terminal tool output cannot pollute healthy profile or publish tool calls', async () => {
+  for (const call of [
+    { index: 0, id: ' ', function: { name: 'read', arguments: '{}' } },
+    { index: -1, id: 'bad', function: { name: 'read', arguments: '{}' } },
+    { index: 0, id: 'bad', function: { name: 'write', arguments: '{}' } },
+    { index: 0, id: 'bad', function: { name: 'read', arguments: '{' } },
+    { index: 0, id: 'bad', function: { arguments: '{}' } },
+  ]) {
+    const policy = parsePool({ ...base, strategy: 'adaptive' })
+    const sent: string[] = []
+    const gateway = new Gateway(async () => 'test', async (_, init) => {
+      const { model } = JSON.parse(String(init?.body))
+      sent.push(model)
+      return new Response('data: ' + JSON.stringify({ model, choices: [{
+        delta: model === 'lead' ? { tool_calls: [call] } : { content: 'OK' },
+        finish_reason: model === 'lead' ? 'tool_calls' : 'stop',
+      }] }) + '\n\n')
+    })
+    gateway.configure(policy)
+    const trace: TurnTrace = { session: 'bad-tool', turn: 1, startedAt: Date.now(), signal, attempts: [], include: new Set() }
+    const route = new LeadRoute(() => policy, gateway, {} as any, () => trace)
+    const run = () => route.stream({ provider: 'lmo', model: 'lmo', sessionId: trace.session, signal,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Extract ID: T91' }] }], tools: [{ name: 'read', description: 'read', parameters: {} }] })
+    await assert.rejects(run().next())
+    assert.equal(gateway.router.stats().routes.find(row => row.model === 'lead')?.samples, 0)
+    assert.equal(gateway.stats().active, 0)
+    assert.equal(gateway.stats().quarantined, 0)
+    const chunks = await Array.fromAsync(run())
+    assert.deepEqual(sent, ['lead', 'local'])
+    assert.equal(chunks.filter(chunk => chunk.type === 'finish').length, 1)
+  }
+})
+
+test('explicit worker HTTP 400 falls back serially and pins the turn to primary', async () => {
+  const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], verifiedToolHistory: true, id: 'qwen38-fp8' }] })
+  const sent: any[] = []
+  let rejectWorker = true
+  const gateway = new Gateway(async () => 'test', async (_, init) => {
+    const body = JSON.parse(String(init?.body)); sent.push(body)
+    if (rejectWorker && body.model === 'qwen38-fp8') return new Response(JSON.stringify({
+      error: { code: 'unsupported_parameter', message: 'secret-error-body' },
+    }), { status: 400, headers: { 'x-request-id': 'private-provider-id' } })
+    const delta = { content: 'ok' }
+    return new Response('data: ' + JSON.stringify({ choices: [{ delta, finish_reason: 'stop' }] }) + '\n\n')
+  })
+  gateway.configure(policy)
+  const trace: TurnTrace = { session: 'scoped', turn: 1, startedAt: Date.now(), signal, include: new Set(), attempts: [], readOnlyScope: true }
+  const route = new LeadRoute(() => policy, gateway, {} as any, () => trace)
+  const tools = ['read', 'grep', 'lmo_apply_patch', 'lmo_dispatch', 'lmo_collect', 'lmo_rollback_patch'].map(name => ({ name, parameters: {} }))
+  const user = (text: string) => ({ role: 'user', content: [{ type: 'text', text }] })
+  const runtime = { ...user('Runtime policy: read-only'), source: { kind: 'runtime-context' } }
+  const messages = [user('读取后只返回status值'),
+    { role: 'assistant', content: [{ type: 'reasoning', text: 'private paired thought' }, { type: 'tool-call', name: 'read', id: 'x', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'x', content: [{ type: 'text', text: '{"status":"ok"}' }] }, runtime,
+    { role: 'system', content: [{ type: 'text', text: 'Host refreshes the system context.' }] }]
+  const run = (history: any[]) => Array.fromAsync(route.stream({ provider: 'lmo', model: 'lmo', sessionId: trace.session, signal, messages: history, tools }))
+  await run([user('提取编号：T91'), runtime])
+  assert.equal(sent[0].model, 'lead')
+  assert.deepEqual(sent[0].tools.map((t: any) => t.function.name), tools.map(t => t.name))
+  assert.equal(trace.attempts[0].phase, 'read-route')
+  const permit = await gateway.router.acquire(policy.endpoints[0], sent[0], signal, 'read')
+  gateway.router.dispatch(permit); permit!.started! -= 6000
+  gateway.router.packet(permit, { choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }); gateway.router.finish(permit)
+  const chunks = await run(messages)
+  assert.deepEqual(sent.map(x => x.model), ['lead', 'qwen38-fp8', 'lead'])
+  assert.equal(trace.attempts[1].failureDetail, 'unsupported_parameter')
+  assert.equal(trace.attempts[1].httpStatus, 400)
+  assert.equal(trace.attempts[1].outcome, 'refused')
+  assert.match(trace.attempts[1].upstreamHash!, /^[a-f0-9]{64}$/)
+  assert.doesNotMatch(JSON.stringify(trace.attempts), /secret-error-body|private-provider-id/)
+  assert.equal(trace.attempts[1].error, 'BAD_REQUEST')
+  assert.equal(trace.attempts[2].phase, 'read-failover')
+  assert.equal(sent[2].messages.find((m: any) => m.role === 'tool').tool_call_id, 'x')
+  assert.equal(sent[2].messages.find((m: any) => m.role === 'assistant').reasoning_content, 'private paired thought')
+  assert.ok(chunks.some((c: any) => c.type === 'finish'))
+  await run(messages)
+  assert.deepEqual(sent.map(x => x.model), ['lead', 'qwen38-fp8', 'lead', 'lead'])
+  assert.equal(gateway.stats().active, 0)
+  assert.equal(gateway.stats().quarantined, 0)
+})
+
+test('worker authentication refusal does not cause a serial retry', async () => {
+  const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], verifiedToolHistory: true, id: 'qwen38-fp8' }] })
+  const sent: any[] = []
+  let rejectWorker = true
+  const gateway = new Gateway(async () => 'test', async (_, init) => {
+    const body = JSON.parse(String(init?.body)); sent.push(body)
+    if (rejectWorker && body.model === 'qwen38-fp8') return new Response('synthetic incompatible request', { status: 401 })
+    const delta = { content: 'ok' }
+    return new Response('data: ' + JSON.stringify({ choices: [{ delta, finish_reason: 'stop' }] }) + '\n\n')
+  })
+  gateway.configure(policy)
+  const trace: TurnTrace = { session: 'scoped', turn: 1, startedAt: Date.now(), signal, include: new Set(), attempts: [], readOnlyScope: true }
+  const route = new LeadRoute(() => policy, gateway, {} as any, () => trace)
+  const tools = ['read', 'grep', 'lmo_apply_patch', 'lmo_dispatch', 'lmo_collect', 'lmo_rollback_patch'].map(name => ({ name, parameters: {} }))
+  const user = (text: string) => ({ role: 'user', content: [{ type: 'text', text }] })
+  const runtime = { ...user('Runtime policy: read-only'), source: { kind: 'runtime-context' } }
+  const messages = [user('读取后只返回status值'),
+    { role: 'assistant', content: [{ type: 'reasoning', text: 'private paired thought' }, { type: 'tool-call', name: 'read', id: 'x', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'x', content: [{ type: 'text', text: '{"status":"ok"}' }] }, runtime,
+    { role: 'system', content: [{ type: 'text', text: 'Host refreshes the system context.' }] }]
+  const run = (history: any[]) => Array.fromAsync(route.stream({ provider: 'lmo', model: 'lmo', sessionId: trace.session, signal, messages: history, tools }))
+  await run([user('提取编号：T91'), runtime])
+  assert.equal(sent[0].model, 'lead')
+  assert.deepEqual(sent[0].tools.map((t: any) => t.function.name), tools.map(t => t.name))
+  assert.equal(trace.attempts[0].phase, 'read-route')
+  const permit = await gateway.router.acquire(policy.endpoints[0], sent[0], signal, 'read')
+  gateway.router.dispatch(permit); permit!.started! -= 6000
+  gateway.router.packet(permit, { choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }); gateway.router.finish(permit)
+  await assert.rejects(run(messages), /AUTH/)
+  assert.deepEqual(sent.map(x => x.model), ['lead', 'qwen38-fp8'])
+})
+
+test('worker upstream failure does not cause a serial retry', async () => {
+  const policy = parsePool({ ...base, strategy: 'adaptive', workers: [{ ...base.workers[0], verifiedToolHistory: true, id: 'qwen38-fp8' }] })
+  const sent: any[] = []
+  let rejectWorker = true
+  const gateway = new Gateway(async () => 'test', async (_, init) => {
+    const body = JSON.parse(String(init?.body)); sent.push(body)
+    if (rejectWorker && body.model === 'qwen38-fp8') return new Response('synthetic incompatible request', { status: 503 })
+    const delta = { content: 'ok' }
+    return new Response('data: ' + JSON.stringify({ choices: [{ delta, finish_reason: 'stop' }] }) + '\n\n')
+  })
+  gateway.configure(policy)
+  const trace: TurnTrace = { session: 'scoped', turn: 1, startedAt: Date.now(), signal, include: new Set(), attempts: [], readOnlyScope: true }
+  const route = new LeadRoute(() => policy, gateway, {} as any, () => trace)
+  const tools = ['read', 'grep', 'lmo_apply_patch', 'lmo_dispatch', 'lmo_collect', 'lmo_rollback_patch'].map(name => ({ name, parameters: {} }))
+  const user = (text: string) => ({ role: 'user', content: [{ type: 'text', text }] })
+  const runtime = { ...user('Runtime policy: read-only'), source: { kind: 'runtime-context' } }
+  const messages = [user('读取后只返回status值'),
+    { role: 'assistant', content: [{ type: 'reasoning', text: 'private paired thought' }, { type: 'tool-call', name: 'read', id: 'x', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'x', content: [{ type: 'text', text: '{"status":"ok"}' }] }, runtime,
+    { role: 'system', content: [{ type: 'text', text: 'Host refreshes the system context.' }] }]
+  const run = (history: any[]) => Array.fromAsync(route.stream({ provider: 'lmo', model: 'lmo', sessionId: trace.session, signal, messages: history, tools }))
+  await run([user('提取编号：T91'), runtime])
+  assert.equal(sent[0].model, 'lead')
+  assert.deepEqual(sent[0].tools.map((t: any) => t.function.name), tools.map(t => t.name))
+  assert.equal(trace.attempts[0].phase, 'read-route')
+  const permit = await gateway.router.acquire(policy.endpoints[0], sent[0], signal, 'read')
+  gateway.router.dispatch(permit); permit!.started! -= 6000
+  gateway.router.packet(permit, { choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }); gateway.router.finish(permit)
+  await assert.rejects(run(messages), { code: 'LMO_UPSTREAM_UNKNOWN' })
+  assert.deepEqual(sent.map(x => x.model), ['lead', 'qwen38-fp8'])
+  assert.equal(trace.attempts[1].outcome, 'unknown')
+  assert.equal(trace.attempts[1].error, 'LMO_UPSTREAM_UNKNOWN')
+  assert.equal(gateway.stats().quarantined, 1)
+})
+
+test('a lost response survives restart, only matching authoritative status clears isolation', async t => {
+  const dir = await temp(t)
+  const endpoint = pool.endpoints[0]
+  let sends = 0, id = ''
+  const gateway = new Gateway(async () => 'hidden', async (_, init) => {
+    sends++
+    id = new Headers(init?.headers).get('x-client-request-id')!
+    return new Response('data: {"choices":[]}\n\n', { headers: { 'x-request-id': 'provider-42' } })
+  }, undefined, dir)
+  gateway.configure(pool)
+  await assert.rejects(Array.fromAsync(gateway.stream(endpoint, payload, signal)), { code: 'LMO_UPSTREAM_UNKNOWN' })
+  assert.equal(gateway.stats().quarantined, 1)
+  assert.match(id, /^[0-9a-f-]{36}$/)
+  const disk = await (await import('node:fs/promises')).readFile(join(dir, 'routing-pending', id + '.json'), 'utf8')
+  assert.doesNotMatch(disk, /provider-42|hidden|shared.example/)
+  assert.match(JSON.parse(disk).upstreamHash, /^[a-f0-9]{64}$/)
+  assert.equal(sends, 1)
+  const next = new Router(dir)
+  next.configure(pool)
+  assert.equal(next.stats().quarantined, 1)
+  for (const state of ['accepted', 'running', 'unknown']) {
+    assert.equal(await next.reconcile(id, endpoint, async () => ({ state, requestId: 'provider-42' })), false)
+  }
+  const confirmed = async () => ({ state: 'cancelled', requestId: 'provider-42' })
+  assert.equal(await next.reconcile(id, pool.endpoints[1], confirmed), false)
+  assert.equal(await next.reconcile(id, endpoint, async () => ({ state: 'completed', requestId: 'wrong' })), false)
+  await assert.rejects(next.acquire(pool.endpoints[1], payload, signal), /QUARANTINED/)
+  await assert.rejects(Array.fromAsync(gateway.stream(endpoint, payload, signal)), /QUARANTINED/)
+  assert.equal(sends, 1)
+  assert.equal(await next.reconcile(id, endpoint, confirmed), true)
+  assert.equal(await next.reconcile(id, endpoint, confirmed), false)
+  assert.equal(next.stats().quarantined, 0)
+  next.finish(await next.acquire(endpoint, payload, signal))
+  assert.equal(sends, 1)
+})
+
+test('pending marker blocks another process before any response and disappears on terminal', async t => {
+  const dir = await temp(t)
+  const a = new Router(dir), b = new Router(dir)
+  a.configure(pool); b.configure(pool)
+  const p = await a.acquire(pool.endpoints[0], payload, signal)
+  const competing = await b.acquire(pool.endpoints[1], payload, signal)
+  a.dispatch(p)
+  assert.throws(() => b.dispatch(competing), /QUARANTINED/)
+  b.finish(competing)
+  assert.equal(b.stats().dispatched, 0)
+  assert.equal(b.stats().active, 0)
+  await assert.rejects(b.acquire(pool.endpoints[0], payload, signal), /QUARANTINED/)
+  a.packet(p, { choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] })
+  a.finish(p)
+  b.finish(await b.acquire(pool.endpoints[0], payload, signal))
+})
+
+test('same process requires a confirmed terminal and releases its slot exactly once', async t => {
+  const a = new Router(await temp(t))
+  a.configure(pool)
+  const endpoint = pool.endpoints[0]
+  const p = await a.acquire(endpoint, payload, signal)
+  a.dispatch(p)
+  a.received(p, new Headers({ 'request-id': 'known' }))
+  a.finish(p, new DOMException('cancel', 'AbortError'))
+  assert.equal(await a.reconcile(p!.requestId!, endpoint, async () => ({ state: 'completed', requestId: 'known' })), true)
+  assert.equal(a.stats().active, 0)
+  assert.equal(a.stats().quarantined, 0)
+})
+
+test('nonstream budget exhaustion and reasoning-only stop are terminal but not healthy', async () => {
+  for (const finish_reason of ['length', 'stop']) {
+    const gateway = new Gateway(async () => 'test', async () => Response.json({
+      choices: [{ message: { reasoning_content: 'thinking', content: finish_reason === 'length' ? 'partial' : '' }, finish_reason }],
+      usage: { completion_tokens: 512 },
+    }))
+    gateway.configure(pool)
+    const result = await gateway.complete(pool.endpoints[0], 'lead', [], signal, { maxTokens: 512 })
+    assert.equal(result.finishReason, finish_reason)
+    assert.equal(gateway.stats().routes[0].samples, 0)
+    assert.equal(gateway.stats().quarantined, 0)
+  }
+})
+
+// Selected transport assertions from Dot E3. These exercise real adapter paths,
+// not the external host's scheduling, tool execution or cancellation API.
+for (const sample of wireCases) test(sample.id + ' wire outcome and publication', async t => {
+  const dir = await temp(t)
+  let sends = 0, published = 0
+  const gateway = new Gateway(async () => 'test', async () => {
+    sends++
+    let stream = ''
+    for (const e of sample.events) {
+      if (e.kind === 'mock_http_refusal') return new Response('', { status: e.httpStatus })
+      if (e.kind === 'stream_fault') {
+        if (e.fault === 'malformed_stream_after_finish') stream += 'data: {broken\n\n'
+        if (e.fault === 'embedded_error_claim_http400') stream += 'data: {"error":{"status":400}}\n\n'
+        break
+      }
+      const v = e.value
+      const delta = typeof v === 'object'
+        ? { tool_calls: [{ index: v.index, id: v.id, function: { name: v.name, arguments: v.arguments } }] }
+        : e.deltaKind === 'reasoning' ? { reasoning_content: v } : { content: v }
+      stream += 'data: ' + JSON.stringify({ choices: [{ delta, finish_reason: e.finishReason }] }) + '\n\n'
+    }
+    return new Response(stream)
+  }, undefined, dir)
+  gateway.configure(pool)
+  const trace: TurnTrace = { session: sample.id, turn: 1, startedAt: Date.now(), attempts: [], signal, include: new Set() }
+  const route = new LeadRoute(() => pool, gateway, { primaryRateLimit() {} } as any, () => trace)
+  const run = async () => {
+    for await (const c of route.stream({ provider: 'lmo', model: 'lmo', sessionId: sample.id, signal,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Extract ID: T91' }] }],
+      tools: [{ name: 'read', parameters: {} }] })) {
+      if (c.type === 'tool-call-delta' || c.blockType === 'tool-call') published++
+    }
+  }
+  if (sample.id === 'E3-P01') await run()
+  else await assert.rejects(run())
+  if (sample.held) await assert.rejects(run(), /QUARANTINED/)
+  assert.equal(sends, sample.sends)
+  assert.equal(published, sample.published)
+  assert.equal(gateway.stats().quarantined, Number(sample.held))
+})
+
+test('a headerless timeout cannot be cleared by asserting a client ID or by switching strategy', async t => {
+  const dir = await temp(t)
+  const a = new Router(dir)
+  a.configure(pool)
+  const p = await a.acquire(pool.endpoints[0], payload, signal)
+  a.dispatch(p)
+  a.finish(p, new DOMException('expired', 'TimeoutError'))
+  const other = new Router(dir)
+  other.configure(parsePool(base))
+  const id = p!.requestId!
+  assert.equal(await other.reconcile(id, pool.endpoints[0], async () => ({ state: 'cancelled', requestId: id })), false)
+  await assert.rejects(other.acquire(pool.endpoints[1], payload, signal), /QUARANTINED/)
+  let sent = 0
+  const probe = new Gateway(async () => 'test', async () => { sent++; return new Response() }, undefined, dir)
+  await assert.rejects(probe.complete(pool.endpoints[0], 'lead', [], signal), /QUARANTINED/)
+  assert.equal(sent, 0)
+})
+
+test('a bare DONE without a finish reason cannot become a successful adaptive stream', async t => {
+  let sends = 0
+  const gateway = new Gateway(async () => 'test', async () => {
+    sends++
+    return new Response('data: [DONE]\n\n')
+  }, undefined, await temp(t))
+  gateway.configure(pool)
+  await assert.rejects(Array.fromAsync(gateway.stream(pool.endpoints[0], payload, signal)), { code: 'LMO_UPSTREAM_UNKNOWN' })
+  assert.equal(gateway.stats().quarantined, 1)
+  assert.equal(sends, 1)
 })

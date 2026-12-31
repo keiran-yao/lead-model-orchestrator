@@ -148,6 +148,10 @@ export async function draftReport(gateway: Gateway, endpoint: Endpoint, model: M
     if (!draft) error = 'BAD_REPORT_DRAFT'
     return draft
   } catch (cause) {
+    if (cause instanceof GatewayError && cause.code === 'LMO_UPSTREAM_UNKNOWN') {
+      error = cause.code
+      throw cause
+    }
     error = signal.aborted ? (signal.reason?.name === 'TimeoutError' ? 'TIMEOUT' : 'CANCELLED')
       : cause instanceof GatewayError ? cause.code : 'TRANSPORT'
     if (cause instanceof GatewayError) retryAfter = cause.retryAfter

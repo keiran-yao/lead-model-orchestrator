@@ -152,24 +152,29 @@ test('lead stream keeps its overall deadline and respects turn cancellation', as
 
 test('queues real worker attempts, retries bounded transient failures and persists activity', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lmo-test-'))
-  let calls = 0
+  let calls = 0, active = 0, peak = 0
+  const verifiedPool = parsePool({ ...pool, endpoints: pool.endpoints.map(e => ({ ...e, verified429Refusal: true })) })
   const fake: typeof fetch = async () => {
-    if (++calls === 1) return new Response(null, { status: 429, headers: { 'retry-after': '0.01' } })
-    await delay(10)
-    return Response.json({ choices: [{ message: { role: 'assistant', content: 'Verified.' } }] })
+    calls++; active++; peak = Math.max(peak, active)
+    try {
+      if (calls === 1) return new Response(null, { status: 429, headers: { 'retry-after': '0.01' } })
+      await delay(10)
+      return Response.json({ choices: [{ message: { role: 'assistant', content: 'Verified.' }, finish_reason: 'stop' }] })
+    } finally { active-- }
   }
   const gateway = new Gateway(async () => 'synthetic', fake)
   const file = join(root, 'activity.json')
   const service = new Tasks(gateway, file)
   try {
     const owner = { session: 'session', turn: 1, signal: new AbortController().signal, include: new Set<string>() }
-    const [task] = service.dispatch(owner, 'call', [{ kind: 'analysis', input: 'text', objective: 'review' }], pool)
+    const [task] = service.dispatch(owner, 'call', [{ kind: 'analysis', input: 'text', objective: 'review' }], verifiedPool)
     assert.equal(task?.status, 'queued')
     assert.equal(JSON.parse(JSON.stringify(task)).status, 'queued')
     const [result] = await service.collect(owner, [task!.id], AbortSignal.timeout(5000), true, false)
     assert.equal(result.status, 'succeeded')
     assert.equal(result.model, 'test-worker')
     assert.equal(result.attempt, 2)
+    assert.equal(calls, 2)
     assert.equal(result.progress, 'model')
     assert.ok(result.progressAt! >= result.queuedAt)
     assert.equal(result.deadlineAt! - result.queuedAt, 5 * 60_000)
@@ -182,12 +187,16 @@ test('queues real worker attempts, retries bounded transient failures and persis
     const queued = reopened.dispatch(owner, 'after-restart', [
       { kind: 'analysis', input: 'text', objective: 'review again' },
       { kind: 'analysis', input: 'text', objective: 'review separately' },
-    ], pool)
+    ], verifiedPool)
     const restored = await reopened.collect(owner, queued.map(row => row.id), AbortSignal.timeout(5000), true, false)
     assert.deepEqual(restored.map(row => row.parallelLimit), [1, 1])
+    assert.deepEqual(restored.map(row => row.status), ['succeeded', 'succeeded'])
+    assert.equal(calls, 4)
+    assert.equal(peak, 1)
+    assert.equal(active, 0)
     reopened.dispose()
     await reopened.flush()
-    const [cancelled] = service.dispatch(owner, 'cancel', [{ kind: 'analysis', input: 'text', objective: 'review' }], pool)
+    const [cancelled] = service.dispatch(owner, 'cancel', [{ kind: 'analysis', input: 'text', objective: 'review' }], verifiedPool)
     service.cancel(owner.session, owner.turn)
     assert.equal(service.forCall('cancel')[0].id, cancelled?.id)
     assert.equal(service.forCall('cancel')[0].status, 'cancelled')
@@ -251,7 +260,7 @@ test('dispatches two jobs concurrently with a single worker model and cancels in
   } finally { service.dispose() }
 })
 
-test('retries a stalled worker within the original task deadline', async context => {
+test('a dispatched stalled worker expires without replay within the original task deadline', async context => {
   const setTimer = globalThis.setTimeout
   context.mock.method(globalThis, 'setTimeout', (callback: (...args: any[]) => void, ms?: number, ...args: any[]) =>
     setTimer(callback, ms === 120_000 ? 35 : ms, ...args))
@@ -271,8 +280,11 @@ test('retries a stalled worker within the original task deadline', async context
     const [task] = service.dispatch(owner, 'stall', [{ kind: 'analysis', input: 'input', objective: 'check' }], pool)
     const [result] = await service.collect(owner, [task.id], signal, true, false)
     assert.equal(firstSignal?.aborted, true)
-    assert.equal(result.status, 'succeeded')
-    assert.equal(result.attempt, 2)
+    assert.equal(result.status, 'expired')
+    assert.equal(result.error, 'LMO_UPSTREAM_UNKNOWN')
+    assert.equal(result.attempt, 1)
+    assert.equal(result.output, null)
+    assert.equal(calls, 1)
     assert.equal(result.deadlineAt, task.deadlineAt)
   } finally { service.dispose() }
 })

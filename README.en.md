@@ -4,11 +4,11 @@
 
 LMO orchestrates engineering agents on Windows. The DeepSeek Harness plugin supports a lead model, qualified workers and optional independent inference nodes. The Python CLI and MCP service retain their existing execution model.
 
-## 1.5.0 preview
+## 2.0.0
 
-Choose **LMO-1.5**. Existing profiles use Classic by default. Start with Adaptive and explicitly qualify a worker for read-only steps. Resilient and Advanced require calibrated budgets for extra attempts. [Plugin guide](plugins/dsh-lmo/README.en.md) · [Implementation and validation](docs/LMO-1.5.0.md)
+Choose **LMO-2.0**. Existing profiles use Classic by default. Start with Adaptive and explicitly qualify a worker for read-only steps. Resilient and Advanced require calibrated budgets for extra attempts. [Plugin guide](plugins/dsh-lmo/README.en.md) · [1.5.0 validation history](docs/LMO-2.0.0.md)
 
-Build the review package with Node 24 via `npm ci` and `npm run package --prefix plugins/dsh-lmo`. The archive is written to `.lmo/dsh-lmo-1.5.0.tgz`.
+Build the review package with Node 24 via `npm ci` and `npm run package --prefix plugins/dsh-lmo`. The archive is written to `.lmo/dsh-lmo-2.0.0.tgz`.
 
 ## 1.4.4 release
 
