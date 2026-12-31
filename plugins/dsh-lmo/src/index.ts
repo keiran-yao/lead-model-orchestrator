@@ -516,6 +516,22 @@ export function apply(ctx: any, config: any) {
             const call = bounded(url.searchParams.get('call'), 256, 'tool call ID')
             return json(res, 200, { tasks: tasks.forCall(call) })
           }
+          if (req.method === 'GET' && action === 'health') {
+            const session = bounded(url.searchParams.get('session'), 512, 'session ID')
+            // Reading the display must not configure the router or probe credentials.
+            let pool: Pool | undefined
+            try {
+              const raw = config.pool.get()
+              if (raw != null) pool = parsePool(raw)
+            } catch { /* Invalid/absent configuration remains unknown. */ }
+            const turn = activeTurns.get(session)
+            const models = turn?.strategy ? activity.forSession(session).map(row => ({
+              model: row.model, ...(typeof row.rate === 'number' && Number.isFinite(row.rate) && row.rate > 0 && !row.estimated
+                ? { rate: row.rate } : {}),
+            })) : []
+            return json(res, 200, { health: gateway.router.healthSnapshot(pool),
+              turnStrategy: turn?.strategy ?? null, actual: models })
+          }
           if (req.method === 'GET' && action === 'router') {
             return json(res, 200, { router: gateway.stats() })
           }
