@@ -190,7 +190,7 @@ export class LeadRoute extends LlmAdapter {
           const code = error instanceof GatewayError ? error.code : 'BAD_OUTPUT'
           throw new LlmError('LMO direct model: ' + code, code)
         } finally {
-          const usage = running.end()
+          const usage = running.end({ error: attempt?.error ?? (attempt ? undefined : 'UNCONFIRMED'), outcome: attempt?.outcome })
           if (attempt && usage) attempt.usage = usage
           reservation.release(attempt)
         }
@@ -332,7 +332,7 @@ export class LeadRoute extends LlmAdapter {
       if (cause instanceof GatewayError) retryAfter = cause.retryAfter
     } finally {
       clearTimeout(softTimer)
-      usage = running.end()
+      usage = running.end({ error })
       const attempt: ModelAttempt = { phase, requestedModel: model.id, responseModel, startedAt,
         elapsedMs: Date.now() - startedAt, error, retryAfter, usage }
       trace.attempts.push(attempt)
@@ -358,7 +358,7 @@ export class LeadRoute extends LlmAdapter {
     let attempt: ModelAttempt | undefined
     return draftReport(this.gateway, reservation.endpoint, reservation.model, report, budget, phase,
       row => { trace.attempts.push(row); attempt = row }, running.observe, running.dispatched).finally(() => {
-      const usage = running.end()
+      const usage = running.end({ error: attempt?.error ?? (attempt ? undefined : 'UNCONFIRMED'), outcome: attempt?.outcome })
       if (attempt && usage) attempt.usage = usage
       reservation.release(attempt)
       if (hedged) this.hedgeActive = false
@@ -573,7 +573,7 @@ export class LeadRoute extends LlmAdapter {
       clearTimeout(bodyTimer)
       clearTimeout(serverTimer)
       budget.close()
-      const measuredUsage = running.end()
+      const measuredUsage = running.end({ error: errorCode ?? (options.signal?.aborted ? 'CANCELLED' : undefined), outcome: receipt.outcome })
       trace?.attempts.push({ ...receipt, phase, step, thinking: payload.chat_template_kwargs?.enable_thinking, requestedModel: pool.primary.id, responseModel, firstReasoningMs, firstTextMs, startedAt,
         elapsedMs: Date.now() - startedAt, usage: measuredUsage,
         error: errorCode ?? (options.signal?.aborted ? 'CANCELLED' : undefined), failureDetail })

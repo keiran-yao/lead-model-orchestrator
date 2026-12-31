@@ -153,3 +153,64 @@ test('completed calls retain exact measured rate only, and recent session cache 
   assert.deepEqual(activity.recentForSession('s0'), [])
   assert.deepEqual(activity.recentForSession('s128'), [{ model: 'lead', count: 1, requestMs: 1000, tokens: 112, rate: 12, estimated: false }])
 })
+
+test('passive status observes actual dispatch and terminal independently of strategy; retains separate model evidence', () => {
+  let now = 0
+  const activity = new ModelActivity(() => now)
+  const unused = activity.begin('a', 'worker', 'qwen'); unused.end()
+  assert.deepEqual(activity.passiveHealth('a'), [])
+  const lead = activity.begin('a', 'lead', 'deepseek')
+  lead.dispatched()
+  assert.equal(activity.passiveHealth('a')[0].state, 'waiting')
+  now = 200
+  lead.observe({ model: 'server-alias', choices: [{ delta: { content: 'hello' } }] })
+  assert.equal(activity.passiveHealth('a')[0].state, 'observing')
+  now = 400
+  lead.observe({ choices: [{ finish_reason: 'stop' }] })
+  lead.observe({ choices: [], usage: { completion_tokens: 1 } })
+  lead.end({ outcome: 'terminal' })
+  assert.deepEqual(activity.passiveHealth('a'), [{ model: 'deepseek', state: 'observed-ok', firstMs: 200, ageMs: 0 }])
+  assert.deepEqual(activity.passiveHealth('b'), [])
+  const q = activity.begin('a', 'worker', 'qwen')
+  q.dispatched()
+  now = 5_500
+  assert.equal(activity.passiveHealth('a').find(x => x.model === 'qwen')?.state, 'observed-slow')
+  q.observe({ choices: [{ delta: { content: 'late' } }] })
+  q.observe({ choices: [{ finish_reason: 'stop' }] })
+  q.end()
+  assert.equal(activity.passiveHealth('a').find(x => x.model === 'qwen')?.state, 'observed-slow')
+  assert.equal(activity.passiveHealth('a').find(x => x.model === 'deepseek')?.state, 'observed-ok')
+  now = 305_501
+  assert.ok(activity.passiveHealth('a').every(x => x.state === 'stale'))
+  activity.discardTurn('a')
+  assert.deepEqual(activity.passiveHealth('a'), [])
+})
+
+test('passive evidence never reports success from missing or duplicate terminal, failed call, truncation or cancellation', () => {
+  let now = 0
+  const activity = new ModelActivity(() => now)
+  const run = (evidence: {error?: string; outcome?: string}, stops: string[] = []) => {
+    const call = activity.begin('a', 'lead', 'lead'); call.dispatched()
+    now += 100; call.observe({choices:[{delta:{content:'x'}}]})
+    for (const stop of stops) call.observe({choices:[{finish_reason:stop}]})
+    call.end(evidence)
+    return activity.passiveHealth('a')[0]?.state
+  }
+  assert.equal(run({}, []), 'observed-unconfirmed')
+  assert.equal(run({}, ['stop','stop']), 'observed-unconfirmed')
+  assert.equal(run({outcome:'unknown'}, ['stop']), 'observed-unconfirmed')
+  assert.equal(run({error:'RATE_LIMIT',outcome:'refused'}), 'observed-busy')
+  assert.equal(run({error:'BAD_OUTPUT'}, ['stop']), 'observed-error')
+  assert.equal(run({error:'LMO_OUTPUT_TRUNCATED'}, ['length']), 'observed-truncated')
+  assert.equal(run({}, ['stop']), 'observed-ok')
+  assert.equal(run({error:'CANCELLED'}), 'observed-ok')
+  const native = activity.begin('a','standalone','foreign')
+  native.dispatched(); native.observe({choices:[{finish_reason:'stop'}]});native.end()
+  assert.equal(activity.passiveHealth('a').length,1)
+  const hold = activity.begin('a','lead','lead');hold.dispatched()
+  now += 100;hold.observe({choices:[{delta:{content:'short'}}]})
+  now += 6000
+  assert.equal(activity.passiveHealth('a')[0].state,'observed-slow')
+  hold.observe({choices:[{delta:{content:'late'}}]}); hold.observe({choices:[{finish_reason:'stop'}]}); hold.end()
+  assert.equal(activity.passiveHealth('a')[0].state,'observed-slow')
+})

@@ -3,6 +3,8 @@ import { registerHooks } from 'node:module'
 import { test } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
 import { Gateway } from '../src/gateway.ts'
+import { ModelActivity } from '../src/model-activity.ts'
+import { meterWorkerCalls } from '../src/metering.ts'
 import { parsePool, PROTOCOL } from '../src/config.ts'
 import { Tasks } from '../src/tasks.ts'
 import { streamDirect } from '../src/direct-route.ts'
@@ -294,4 +296,43 @@ test('classic direct explicitly verified 429 control: one allowed serial fallbac
     assert.equal(state.attempts[1].outcome, 'terminal')
     assert.equal(events.filter(event => event.type === 'finish').length, 1)
   } finally { tasks.dispose() }
+})
+
+test('classic actual adapter updates passive model status while preserving one POST and no unknown retry', async () => {
+  for (const [fault, expected] of [['ok','observed-ok'], ['eof','observed-unconfirmed'], ['refusal','observed-error']] as const) {
+    const mock = mockGateway(classic, fault)
+    const tasks = new Tasks(mock.gateway)
+    const state = trace()
+    const activity = new ModelActivity()
+    const route = new LeadRoute(() => classic, mock.gateway, tasks, () => state, () => state.session, activity)
+    try {
+      const stream = route.stream({provider:'lmo',model:'lmo',sessionId:state.session,signal:state.signal,tools:[],
+        messages:[{role:'user',content:[{type:'text',text:'Synthetic only'}]}]})
+      if (fault === 'ok') await consume(stream)
+      else await assert.rejects(consume(stream))
+      assert.deepEqual(mock.requests,['lead'])
+      assert.equal(activity.passiveHealth(state.session)[0].state,expected)
+      assert.equal(activity.passiveHealth(state.session)[0].model,'lead')
+    } finally { tasks.dispose() }
+  }
+})
+
+test('classic metered worker captures non-stream terminal and refusal without extra sends', async () => {
+  let requests = 0
+  const gateway = new Gateway(async () => 'synthetic-mock-only', async () => {
+    requests++
+    if (requests === 2) return new Response(null,{status:429})
+    return Response.json({choices:[{message:{role:'assistant',content:'synthetic'},finish_reason:'stop'}]})
+  })
+  gateway.configure(classic)
+  const activity = new ModelActivity()
+  const ctx = {llm:{}, async *waterfall(_s:unknown,_e:unknown,_o:unknown,next:()=>AsyncIterable<unknown>){yield* next()}}
+  const complete = meterWorkerCalls(ctx,gateway,activity)
+  const endpoint = classic.endpoints[1], model = classic.workers[0]
+  await complete('parent',endpoint,model,[],AbortSignal.timeout(1000),{})
+  assert.equal(activity.passiveHealth('parent')[0].state,'observed-ok')
+  assert.equal(activity.passiveHealth('parent')[0].firstMs,undefined)
+  await assert.rejects(complete('parent',endpoint,model,[],AbortSignal.timeout(1000),{}))
+  assert.equal(activity.passiveHealth('parent')[0].state,'observed-busy')
+  assert.equal(requests,2)
 })

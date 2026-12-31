@@ -532,7 +532,7 @@ export function apply(ctx: any, config: any) {
             return json(res, 200, { health: gateway.router.healthSnapshot(pool),
               turnStrategy: turn?.strategy ?? null, actual: models,
               observed: turn?.strategy ? activity.observedForSession(session) : [],
-              last: activity.recentForSession(session) })
+              last: activity.recentForSession(session), passive: activity.passiveHealth(session) })
           }
           if (req.method === 'GET' && action === 'router') {
             return json(res, 200, { router: gateway.stats() })

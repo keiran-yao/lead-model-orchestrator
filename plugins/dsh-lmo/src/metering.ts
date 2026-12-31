@@ -1,4 +1,4 @@
-import { Gateway, usageFrom } from './gateway.ts'
+import { Gateway, GatewayError, usageFrom } from './gateway.ts'
 import type { Endpoint, Model } from './config.ts'
 import type { ModelActivity } from './model-activity.ts'
 
@@ -18,14 +18,19 @@ export function meterWorkerCalls(ctx: any, gateway: Gateway, activity?: ModelAct
       sessionId, signal, purpose: 'lmo-worker', maxTokens: options.maxTokens,
     }, async function* () {
       let usage: ReturnType<typeof usageFrom>
+      let observedError: string | undefined
       const running = activity?.begin(sessionId, 'worker', model.id)
       try {
         result = await gateway.complete(endpoint, model.id, messages, signal, {
           ...options, onUsage: value => { usage = usageFrom(value) }, onPacket: running?.observe,
           onDispatch: running?.dispatched,
         })
+      } catch (error) {
+        observedError = error instanceof GatewayError && error.code === 'LMO_UPSTREAM_UNKNOWN' ? error.code
+          : signal.aborted ? 'CANCELLED' : error instanceof GatewayError ? error.code : 'TRANSPORT'
+        throw error
       } finally {
-        running?.end()
+        running?.end({ error: observedError, finishReason: result?.finishReason })
         if (usage) yield { type: 'usage', usage }
       }
       yield { type: 'finish', reason: { kind: result.finishReason === 'length' ? 'max-tokens' : 'stop' },

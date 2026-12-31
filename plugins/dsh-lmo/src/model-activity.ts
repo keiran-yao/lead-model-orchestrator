@@ -6,13 +6,21 @@ type Role = 'lead' | 'worker' | 'standalone'
 type DisplayCall = { model: string; count: number; requestMs: number; rate?: number; estimated?: boolean; tokens?: number }
 
 const windowMs = 3000
+const displayFreshMs = 300_000
+const displaySlowFirstMs = 5_000
+type PassiveState = 'observed-ok' | 'observed-slow' | 'observed-busy' | 'observed-error' | 'observed-truncated' | 'observed-unconfirmed' | 'waiting' | 'observing' | 'stale'
+type PassiveCall = { model: string; state: PassiveState; at: number; firstMs?: number }
+type EndEvidence = { error?: string; outcome?: string; finishReason?: string }
 
 class ModelStream {
   private gatewayCount?: number
   private firstCounterAt?: number
   private lastCounterAt?: number
   private firstOutputAt?: number
+  private terminalReason?: string
+  private terminalCount = 0
   private lastOutputAt?: number
+  private longestOutputGap = 0
   private estimatedTokens = 0
   private gatewaySamples: { time: number; count: number }[] = []
   private estimates: { time: number; count: number }[] = []
@@ -21,7 +29,7 @@ class ModelStream {
   model: string
   usage?: ModelUsage
 
-  constructor(readonly role: Role, model: string) { this.model = model }
+  constructor(readonly role: Role, readonly requestedModel: string) { this.model = requestedModel }
 
   observe(packet: any, time: number) {
     this.trim(time)
@@ -35,6 +43,13 @@ class ModelStream {
       else this.gatewaySamples.push({ time, count: 0 })
       this.gatewayCount = output
     }
+    const choices = packet?.choices
+    if (Array.isArray(choices)) for (const choice of choices) {
+      if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+        this.terminalReason = choice.finish_reason
+        this.terminalCount++
+      }
+    }
     const delta = packet?.choices?.[0]?.delta
     if (!delta) return
     const text = [delta.content, delta.reasoning_content ?? delta.reasoning,
@@ -44,9 +59,30 @@ class ModelStream {
     let units = 0
     for (const char of text) units += char.length > 1 || char.charCodeAt(0) >= 0x2e80 ? 1 : 0.25
     this.firstOutputAt ??= time
+    if (this.lastOutputAt !== undefined) this.longestOutputGap = Math.max(this.longestOutputGap, time - this.lastOutputAt)
     this.lastOutputAt = time
     this.estimatedTokens += units
     this.estimates.push({ time, count: units })
+  }
+
+  passive(now: number, evidence?: EndEvidence): PassiveCall {
+    const firstMs = this.firstOutputAt === undefined || this.dispatchedAt === undefined ? undefined
+      : Math.max(0, this.firstOutputAt - this.dispatchedAt)
+    let state: PassiveState
+    const buffered = this.terminalCount === 0 && firstMs === undefined && evidence?.finishReason !== undefined
+    const terminal = buffered ? evidence?.finishReason : this.terminalReason
+    const slow = Math.max(firstMs ?? 0, this.longestOutputGap, this.lastOutputAt === undefined ? 0 : now - this.lastOutputAt,
+      buffered ? now - (this.dispatchedAt ?? now) : 0) >= displaySlowFirstMs
+    if (evidence === undefined) {
+      state = slow || (firstMs === undefined && now - (this.dispatchedAt ?? now) >= displaySlowFirstMs)
+        ? 'observed-slow' : firstMs === undefined ? 'waiting' : 'observing'
+    } else if (evidence.outcome === 'unknown' || ['LMO_UPSTREAM_UNKNOWN', 'UNCONFIRMED'].includes(evidence.error ?? '')) state = 'observed-unconfirmed'
+    else if (evidence.error === 'RATE_LIMIT' || evidence.error === 'HTTP_429') state = 'observed-busy'
+    else if (terminal === 'length' || /TRUNCATED/.test(evidence.error ?? '')) state = 'observed-truncated'
+    else if (evidence.error) state = 'observed-error'
+    else if ((!buffered && (this.terminalCount !== 1 || firstMs === undefined)) || !['stop', 'tool_calls'].includes(terminal ?? '')) state = 'observed-unconfirmed'
+    else state = slow ? 'observed-slow' : 'observed-ok'
+    return { model: this.requestedModel, state, at: now, ...(firstMs === undefined ? {} : { firstMs }) }
   }
 
   generation() {
@@ -77,6 +113,7 @@ export class ModelActivity {
   private readonly sessions = new Map<string, Set<ModelStream>>()
   private readonly turns = new Map<string, { turn: number; requests: ModelStream[] }>()
   private readonly completed = new Map<string, DisplayCall[]>()
+  private readonly passiveCompleted = new Map<string, Map<string, PassiveCall>>()
 
   constructor(private readonly now: () => number = () => performance.now()) {}
 
@@ -118,6 +155,7 @@ export class ModelActivity {
   discardTurn(session: string) {
     this.turns.delete(session)
     this.completed.delete(session)
+    this.passiveCompleted.delete(session)
   }
 
   private displayCalls(requests: ModelStream[], now: number, completed?: ModelCallCount[]): DisplayCall[] {
@@ -161,13 +199,43 @@ export class ModelActivity {
         ledger?.requests.push(stream)
       },
       observe: (packet: unknown) => stream.observe(packet, this.now()),
-      end: () => {
-        if (current) stream.endedAt ??= this.now()
+      end: (evidence: EndEvidence = {}) => {
+        if (session && current && stream.endedAt === undefined) {
+          stream.endedAt = this.now()
+          // Display only: the normal routing, usage and isolation paths are unchanged.
+          // Cancellation is not a new model health observation.
+          if (role !== 'standalone' && (evidence.outcome === 'unknown' || !['CANCELLED', 'LMO_REPORT_REPLACED'].includes(evidence.error ?? ''))) {
+            const rows = this.passiveCompleted.get(session) ?? new Map<string, PassiveCall>()
+            const row = stream.passive(stream.endedAt, evidence)
+            rows.delete(model)
+            rows.set(model, row)
+            while (rows.size > 16) rows.delete(rows.keys().next().value!)
+            this.passiveCompleted.delete(session)
+            this.passiveCompleted.set(session, rows)
+            while (this.passiveCompleted.size > 128) this.passiveCompleted.delete(this.passiveCompleted.keys().next().value!)
+          }
+        }
         current?.delete(stream)
         if (session && current?.size === 0 && this.sessions.get(session) === current) this.sessions.delete(session)
         return stream.usage
       },
     }
+  }
+
+  passiveHealth(session: string) {
+    const now = this.now()
+    const result = new Map<string, PassiveCall>()
+    for (const row of this.passiveCompleted.get(session)?.values() ?? []) {
+      result.set(row.model, { ...row, state: now - row.at > displayFreshMs ? 'stale' : row.state })
+    }
+    for (const stream of this.sessions.get(session) ?? []) {
+      if (stream.role === 'standalone' || stream.endedAt !== undefined) continue
+      const row = stream.passive(now)
+      const previous = result.get(row.model)
+      if (previous?.state === 'observed-slow' && previous.at === now) continue
+      result.set(row.model, row)
+    }
+    return [...result.values()].map(({ at, ...row }) => ({ ...row, ageMs: Math.max(0, now - at) }))
   }
 
   forSession(session: string) {

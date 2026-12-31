@@ -154,6 +154,17 @@ test('upper composer health slot renders exactly two model indicators and one li
   assert.ok(finished[0].props.label.includes('13.1 s'))
   assert.ok(finished[0].props.label.includes('22,900'))
   assert.ok(nodes.some(n => n.props?.['data-lmo-live-tps'] && n.children[0] === '— tok/s'))
+  // The real health endpoint now provides independent passive observations.
+  current.passive = [{ model: 'DeepSeek-V4.1-Flash', state: 'observed-ok', ageMs: 10, firstMs: 200 }]
+  nodes.length = 0
+  renderHealth({ sessionId: 'synthetic' })
+  assert.ok(nodes.some(n => n.props?.['data-lmo-health-state'] === 'observed-ok'))
+  assert.ok(nodes.some(n => n.props?.['data-lmo-health-state'] === 'unobserved'))
+  assert.ok(nodes.some(n => n.type === 'HostTooltip' && n.props.label.includes('200 ms')))
+  current.health.quarantined = 1
+  nodes.length = 0
+  renderHealth({ sessionId: 'synthetic' })
+  assert.equal(nodes.filter(n => n.props?.['data-lmo-health-state'] === 'quarantine').length, 2)
 })
 
 test('durable foreign pending is shown as quarantine even without configured models, without modifying the journal', async t => {
