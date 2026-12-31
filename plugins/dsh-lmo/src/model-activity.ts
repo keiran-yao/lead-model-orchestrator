@@ -3,6 +3,7 @@ import { modelIdFrom, usageFrom } from './gateway.ts'
 export type ModelUsage = NonNullable<ReturnType<typeof usageFrom>>
 export type ModelCallCount = { model: string; count: number; requestMs?: number; averageRate?: number; estimated?: boolean }
 type Role = 'lead' | 'worker' | 'standalone'
+type DisplayCall = { model: string; count: number; requestMs: number; rate?: number; estimated?: boolean; tokens?: number }
 
 const windowMs = 3000
 
@@ -75,6 +76,7 @@ class ModelStream {
 export class ModelActivity {
   private readonly sessions = new Map<string, Set<ModelStream>>()
   private readonly turns = new Map<string, { turn: number; requests: ModelStream[] }>()
+  private readonly completed = new Map<string, DisplayCall[]>()
 
   constructor(private readonly now: () => number = () => performance.now()) {}
 
@@ -101,11 +103,49 @@ export class ModelActivity {
       }
       totals.set(stream.model, total)
     }
-    return [...totals].map(([model, { count, requestMs, ms, tokens, estimated }]) =>
+    const calls = [...totals].map(([model, { count, requestMs, ms, tokens, estimated }]) =>
       ({ model, count, requestMs, ...(ms > 0 ? { averageRate: tokens * 1000 / ms, estimated } : {}) }))
+    // Only completed LMO turn call metadata, bounded per live process; never
+    // retain conversation or tool text and never make it a routing signal.
+    if (calls.length) {
+      this.completed.delete(session)
+      this.completed.set(session, this.displayCalls(ledger.requests, endedAt, calls))
+      while (this.completed.size > 128) this.completed.delete(this.completed.keys().next().value!)
+    }
+    return calls
   }
 
-  discardTurn(session: string) { this.turns.delete(session) }
+  discardTurn(session: string) {
+    this.turns.delete(session)
+    this.completed.delete(session)
+  }
+
+  private displayCalls(requests: ModelStream[], now: number, completed?: ModelCallCount[]): DisplayCall[] {
+    const totals = new Map<string, { count: number; requestMs: number; tokens: number; known: boolean }>()
+    for (const stream of requests) {
+      const row = totals.get(stream.model) ?? { count: 0, requestMs: 0, tokens: 0, known: true }
+      row.count++
+      row.requestMs += Math.max(0, (stream.endedAt ?? now) - stream.dispatchedAt!)
+      const tokens = stream.usage?.totalTokens
+      if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens >= 0) row.tokens += tokens
+      else row.known = false
+      totals.set(stream.model, row)
+    }
+    return [...totals].map(([model, row]) => {
+      const call = completed?.find(item => item.model === model)
+      return { model, count: row.count, requestMs: row.requestMs, ...(row.known ? { tokens: row.tokens } : {}),
+        ...(call?.averageRate !== undefined && Number.isFinite(call.averageRate) && call.averageRate > 0
+          ? { rate: call.averageRate, estimated: !!call.estimated } : {}) }
+    })
+  }
+
+  recentForSession(session: string) {
+    return (this.completed.get(session) ?? []).map(row => ({ ...row }))
+  }
+
+  observedForSession(session: string) {
+    return this.displayCalls(this.turns.get(session)?.requests ?? [], this.now())
+  }
 
   begin(session: string | undefined, role: Role, model: string) {
     const stream = new ModelStream(role, model)

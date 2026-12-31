@@ -525,12 +525,14 @@ export function apply(ctx: any, config: any) {
               if (raw != null) pool = parsePool(raw)
             } catch { /* Invalid/absent configuration remains unknown. */ }
             const turn = activeTurns.get(session)
-            const models = turn?.strategy ? activity.forSession(session).map(row => ({
-              model: row.model, ...(typeof row.rate === 'number' && Number.isFinite(row.rate) && row.rate > 0 && !row.estimated
-                ? { rate: row.rate } : {}),
+            const models = turn?.strategy ? activity.forSession(session).filter(row => row.role !== 'standalone').map(row => ({
+              model: row.model, ...(typeof row.rate === 'number' && Number.isFinite(row.rate) && row.rate > 0
+                ? { rate: row.rate, estimated: row.estimated } : {}),
             })) : []
             return json(res, 200, { health: gateway.router.healthSnapshot(pool),
-              turnStrategy: turn?.strategy ?? null, actual: models })
+              turnStrategy: turn?.strategy ?? null, actual: models,
+              observed: turn?.strategy ? activity.observedForSession(session) : [],
+              last: activity.recentForSession(session) })
           }
           if (req.method === 'GET' && action === 'router') {
             return json(res, 200, { router: gateway.stats() })

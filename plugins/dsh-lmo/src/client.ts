@@ -26,6 +26,8 @@ window.__ModuleLoader__.load({
   id: '@local/dsh-lmo',
   factory(require: (key: string) => any) {
     const { createElement: h, useEffect, useState } = require('react')
+    let HostTooltip: any
+    try { HostTooltip = require('@deepseek-ai/dsh-client-ui-primitives/client').Tooltip } catch { /* native title fallback */ }
     const zh = navigator.language.toLowerCase().startsWith('zh')
     const t = (chinese: string, english: string) => zh ? chinese : english
     const label: Record<string, string> = {
@@ -48,46 +50,6 @@ window.__ModuleLoader__.load({
       const result = await response.json()
       if (!response.ok) throw new Error(result.error ?? 'LMO_REQUEST_FAILED')
       return result
-    }
-
-    type LiveModel = { model: string; rate?: number; estimated: boolean }
-    type ProgressFeed = { latest: LiveModel[]; listeners: Set<(models: LiveModel[]) => void>; abort: AbortController;
-      timer?: ReturnType<typeof setTimeout> }
-    const progressFeeds = new Map<string, ProgressFeed>()
-
-    function watchModels(session: string, update: (models: LiveModel[]) => void) {
-      const feed: ProgressFeed = progressFeeds.get(session) ?? { latest: [], listeners: new Set(), abort: new AbortController() }
-      progressFeeds.set(session, feed)
-      feed.listeners.add(update)
-      update(feed.latest)
-      const refresh = async () => {
-        try {
-          const result = await api('progress', { session, signal: feed.abort.signal })
-          if (!feed.abort.signal.aborted) {
-            feed.latest = result.models ?? []
-            for (const listener of feed.listeners) listener(feed.latest)
-          }
-        } catch {}
-        if (!feed.abort.signal.aborted) feed.timer = setTimeout(refresh, 1000)
-      }
-      if (feed.listeners.size === 1) void refresh()
-      return () => {
-        feed.listeners.delete(update)
-        if (feed.listeners.size) return
-        feed.abort.abort()
-        clearTimeout(feed.timer)
-        progressFeeds.delete(session)
-      }
-    }
-
-    function useRunningModels({ sessionId, useSessionStatus }: any): LiveModel[] {
-      const running = useSessionStatus((states: Map<string, { running?: boolean }>) => states.get(sessionId)?.running === true)
-      const [current, setCurrent] = useState<{ session: string; models: LiveModel[] } | null>(null)
-      useEffect(() => {
-        setCurrent(null)
-        if (running && sessionId) return watchModels(sessionId, models => setCurrent({ session: sessionId, models }))
-      }, [sessionId, running])
-      return running && current && current.session === sessionId ? current.models : []
     }
 
     const endpoint = (id: string) => ({ id, name: id, baseURL: '', protocol: PROTOCOL, key: '', found: [] })
@@ -556,13 +518,6 @@ window.__ModuleLoader__.load({
         ' · ', cache, reportStatus ? ' · ' + reportStatus : '', qualityStatus)
     }
 
-    function RunningModels(props: any) {
-      const models = [...new Set(useRunningModels(props).map(row => row.model))]
-      if (!models.length) return null
-      const names = models.join(' · ')
-      return h('span', { style: subtle, title: names, 'aria-label': t('正在调用的模型', 'Models in use') }, names)
-    }
-
     function HealthStatus({ sessionId }: any) {
       const [snapshot, setSnapshot] = useState<any>(null)
       useEffect(() => {
@@ -571,13 +526,17 @@ window.__ModuleLoader__.load({
         const abort = new AbortController()
         let timer: ReturnType<typeof setTimeout>
         async function refresh() {
+          let running = false
           try {
             const result = await api('health', { session: sessionId, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(2000)]) })
-            if (!abort.signal.aborted) setSnapshot({ session: sessionId, ...result })
+            if (!abort.signal.aborted) {
+              running = !!result.turnStrategy
+              setSnapshot({ session: sessionId, ...result })
+            }
           } catch {
             if (!abort.signal.aborted) setSnapshot(null)
           }
-          if (!abort.signal.aborted) timer = setTimeout(refresh, 3000)
+          if (!abort.signal.aborted) timer = setTimeout(refresh, running ? 1000 : 3000)
         }
         void refresh()
         return () => { abort.abort(); clearTimeout(timer) }
@@ -586,65 +545,92 @@ window.__ModuleLoader__.load({
       const view = snapshot?.session === sessionId ? snapshot : null
       const health = view?.health
       const statuses: Record<string, [string, string, string]> = {
-        healthy: ['🟢', t('健康', 'Healthy'), t('近期样本充足，未观察到拥堵信号', 'Sufficient recent samples; no observed congestion')],
-        degraded: ['🟡', t('降级', 'Degraded'), t('观察到失败或并发额度降低', 'Observed failure or reduced concurrency')],
-        congested: ['🟠', t('拥堵', 'Congested'), t('当前资源冷却中', 'Resource cooldown active')],
-        severe: ['🔴', t('严重', 'Severe'), t('近期存在严重等待', 'Recent severe wait observed')],
-        unknown: ['⚫', t('未知', 'Unknown'), t('没有足够新鲜的观测数据', 'Insufficient fresh observations')],
-        quarantine: ['🔒', t('隔离', 'Quarantine'), t('有未确认终态或其他进程在途记录，新请求受阻', 'Unconfirmed or foreign in-flight record; new requests blocked')],
+        healthy: ['#39c77e', t('健康', 'Healthy'), t('近期样本充足，未观察到拥堵信号', 'Sufficient recent samples; no observed congestion')],
+        degraded: ['#e5c04b', t('降级', 'Degraded'), t('观察到失败或并发额度降低', 'Observed failure or reduced concurrency')],
+        congested: ['#ff9c45', t('拥堵', 'Congested'), t('当前资源冷却中', 'Resource cooldown active')],
+        severe: ['#ff6269', t('严重', 'Severe'), t('近期存在严重等待', 'Recent severe wait observed')],
+        unknown: ['#a3afbf', t('未知', 'Unknown'), t('没有足够新鲜的观测数据', 'Insufficient fresh observations')],
+        quarantine: ['#d4a8ff', t('隔离', 'Quarantine'), t('有未确认终态或其他进程在途记录，新请求受阻', 'Unconfirmed or foreign in-flight record; new requests blocked')],
       }
       const strategyLabels: Record<string, string> = { classic: t('固定', 'Classic'), adaptive: t('动态', 'Adaptive'),
         resilient: t('韧性', 'Resilient'), advanced: t('高级', 'Advanced') }
-      const strategy = strategyLabels[view?.turnStrategy ?? health?.strategy] ?? '—'
-      const actual: { model: string; rate?: number }[] = Array.isArray(view?.actual) ? view.actual : []
-      const models: { model: string; role: string; state: string; firstMs?: number; samples: number }[] = Array.isArray(health?.models) ? health.models : []
-      const rows = models.length ? models : [{ model: '', role: '', state: health?.quarantined > 0 ? 'quarantine' : 'unknown', samples: 0 }]
-      const chip = (row: typeof rows[number], i: number) => {
-        const [icon, label, reason] = statuses[health?.quarantined > 0 ? 'quarantine' : row.state] ?? statuses.unknown
-        return h('span', { key: i, title: (row.model ? row.model + ' · ' : '') + reason, style: {
-          display: 'inline-flex', alignItems: 'center', gap: 4, maxWidth: '100%', minWidth: 0,
-          padding: '1px 5px', borderRadius: 5, background: 'var(--dsw-alias-bg-module-platform, transparent)',
-        } }, h('span', { 'aria-hidden': true }, icon),
-        row.model && h('span', { style: { maxWidth: 116, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, row.model),
-        h('span', { style: { fontWeight: 500, whiteSpace: 'nowrap' } }, label))
+      const currentStrategy = view?.turnStrategy ?? health?.strategy
+      const strategy = strategyLabels[currentStrategy] ?? '—'
+      type CallRow = { model: string; rate?: number; estimated?: boolean; count?: number; requestMs?: number; tokens?: number }
+      type ModelRow = { model: string; role: string; state: string; firstMs?: number; samples?: number }
+      const actual: CallRow[] = Array.isArray(view?.actual) ? view.actual : []
+      const observed: CallRow[] = Array.isArray(view?.observed) ? view.observed : []
+      const last: CallRow[] = Array.isArray(view?.last) ? view.last : []
+      const models: ModelRow[] = Array.isArray(health?.models) ? health.models : []
+      const fallback = (role: string): ModelRow => ({ model: '', role, state: 'unknown' })
+      const rows = [models[0] ?? fallback('lead'), models[1] ?? fallback('worker')]
+      const stateOf = (row: ModelRow) => health?.quarantined > 0 ? 'quarantine' : (statuses[row.state] ? row.state : 'unknown')
+      const value = (x: unknown) => typeof x === 'number' && Number.isFinite(x) && x >= 0
+      const number = (x: unknown, digits = 0) => value(x) ? Number(x).toLocaleString(navigator.language, { maximumFractionDigits: digits, minimumFractionDigits: digits }) : '—'
+      const rateText = (rate?: number, estimated = false) => value(rate) && Number(rate) > 0 ? (estimated ? '≈' : '') + number(rate, 1) + ' tok/s' : '— tok/s'
+      const metrics = (row: CallRow, prefix: string) => prefix + ' · ' + t('次数', 'Calls') + ' ' + number(row.count)
+        + ' · ' + t('请求耗时', 'Request time') + ' ' + (value(row.requestMs) ? number(Number(row.requestMs) / 1000, 1) + ' s' : '—')
+        + ' · Token ' + number(row.tokens) + (row.rate !== undefined ? ' · ' + t('平均', 'Avg') + ' ' + rateText(row.rate, row.estimated) : '')
+      const labelFor = (row: ModelRow) => row.model || t('未配置', 'Not configured')
+      const monogram = (row: ModelRow, i: number) => /^deepseek/i.test(row.model) ? ['D', '#60a5fa', '#213758']
+        : /^qwen/i.test(row.model) ? ['Q', '#c0aaff', '#3a2c58']
+        : [row.model ? Array.from(row.model)[0].toUpperCase() : String(i + 1), '#cbd5e1', '#344052']
+      const icon = (row: ModelRow, i: number) => {
+        const [letter, color, fill] = monogram(row, i)
+        return h('span', { 'data-lmo-model-icon': true, 'aria-hidden': true,
+          style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 19, height: 19, borderRadius: 6,
+            background: fill, color, fontSize: 12, fontWeight: 700, flexShrink: 0 } }, letter)
       }
-      const actualLabel = actual.length ? [...new Set(actual.map(row => row.model))].join(' · ') : '—'
-      const metric = (value: unknown, suffix: string) => typeof value === 'number' && Number.isFinite(value) && value > 0
-        ? value.toFixed(suffix === ' ms' ? 0 : 1) + suffix : '—'
-      return h('details', { 'data-lmo-health': true, style: { ...subtle, margin: 0, minWidth: 0, maxWidth: '100%' } },
-        h('summary', { style: { ...flow, gap: 5, cursor: 'pointer', listStyle: 'none', minWidth: 0 },
-          'aria-label': t('LMO 健康状态与策略', 'LMO health and strategy') },
-          h('span', { style: { fontWeight: 600 } }, 'LMO'), ...rows.map(chip),
-          h('span', { style: { whiteSpace: 'nowrap' } }, t('策略', 'Strategy') + ' ' + strategy),
-          h('span', { title: actualLabel, style: { maxWidth: 156, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-            t('调用', 'Calls') + ' ' + actualLabel), h('span', { 'aria-hidden': true }, '⌄')),
-        h('div', { style: { ...section, padding: 8, gap: 4 } },
-          h('span', null, t('本地调度快照', 'Local scheduler snapshot') + ' · ' +
-            t('等待', 'Waiting') + ' ' + (health?.queued ?? '—') + ' · ' + t('隔离', 'Held') + ' ' + (health?.quarantined ?? '—')),
-          ...models.map((row, i) => h('div', { key: 'm-' + i, style: { overflowWrap: 'anywhere' } },
-            row.model + ' · ' + (statuses[health?.quarantined > 0 ? 'quarantine' : row.state] ?? statuses.unknown)[2] +
-            ' · ' + t('首段', 'First segment') + ' ' + metric(row.firstMs, ' ms') +
-            ' · n=' + row.samples)),
-          ...actual.map((row, i) => h('div', { key: 'a-' + i }, row.model + ' · TPS ' + metric(row.rate, ' tok/s'))),
-          !actual.length && h('span', null, 'TPS —')))
-    }
-
-
-    function LiveSpeed(props: any) {
-      const models = useRunningModels(props)
-      if (!models.length) return null
-      const measurements = models.filter(row => typeof row.rate === 'number' && row.rate > 0)
-      const rate = measurements.reduce((total, row) => total + (row.rate ?? 0), 0)
-      const estimated = measurements.length < models.length || measurements.some(row => row.estimated)
-      const reading = rate > 0 ? (estimated ? '≈' : '') + rate.toFixed(1) : '—'
-      return h('span', { 'data-lmo-live-tps': true, style: { ...subtle, margin: 0, padding: '1px 8px',
-        color: 'var(--dsw-alias-label-tertiary, inherit)', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums',
-        fontSize: 'calc(var(--dsh-content-font-size-secondary, 13px) - 1px)',
-        lineHeight: 'calc(20px + var(--dsh-content-font-delta-secondary, 0px))' },
-      title: t('活跃请求的即时输出速率，≈ 表示估算或仅收到部分模型的数据。',
-        'Live output rate across active requests. ≈ indicates an estimate or partial measurements.') },
-      h('style', null, '[data-composer-dock]:has([data-lmo-live-tps]) [data-composer-stat="activity"]{display:none}'),
-      t('实时 ', 'Live '), reading, ' tok/s')
+      const indicator = (state: string, color: string) => state === 'quarantine' ? h('span', { 'aria-hidden': true, style: { flexShrink: 0 } }, '🔒')
+        : h('span', { 'aria-hidden': true, style: { backgroundColor: color, width: 7, height: 7, borderRadius: '50%',
+          display: 'inline-block', flexShrink: 0, boxShadow: '0 0 0 1px rgba(255,255,255,.22)' } })
+      const itemStyle = { display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0, minWidth: 0,
+        whiteSpace: 'nowrap', color: foreground, fontSize: 'calc(var(--dsh-content-font-size-secondary, 13px))',
+        fontVariantNumeric: 'tabular-nums', padding: '2px 4px', cursor: 'default' }
+      // Use the host's own body-ported tooltip when available. Title is an
+      // accessible native fallback for hosts that do not expose the primitive.
+      const hover = (content: any, text: string) => HostTooltip ? h(HostTooltip,
+        { label: text, side: 'top', align: 'end', portal: true, delayMs: 200, focusDelayMs: 0, maxWidth: 360, openOnClick: true }, content)
+        : h('span', { title: text, style: { display: 'inline-flex', minWidth: 0 }, tabIndex: 0 }, content)
+      const chip = (row: ModelRow, i: number) => {
+        const state = stateOf(row), [color, label, reason] = statuses[state]
+        const live = actual.filter(call => call.model === row.model)
+        const activeTurn = observed.find(call => call.model === row.model)
+        const recent = last.find(call => call.model === row.model)
+        const info = [
+          labelFor(row) + ' · ' + (row.role === 'lead' ? t('主模型', 'Lead') : t('次模型', 'Worker')),
+          label + ' · ' + (currentStrategy === 'classic' && state === 'unknown' ? t('固定策略不采集自适应健康样本', 'Classic does not collect adaptive health samples') : reason),
+          t('策略', 'Strategy') + ' ' + strategy,
+          t('首段', 'First segment') + ' ' + (value(row.firstMs) ? number(row.firstMs) + ' ms' : '—') + ' · n=' + number(row.samples),
+          live.length ? t('正在调用', 'Live call') + ' · ' + live.map(call => rateText(call.rate, call.estimated)).join(' / ') : '',
+          activeTurn ? metrics(activeTurn, t('本轮', 'This turn')) : '',
+          recent ? metrics(recent, t('上次', 'Last')) : '',
+          !live.length && !activeTurn && !recent ? t('暂无本会话调用记录', 'No call observed in this session') : '',
+        ].filter(Boolean).join('\n')
+        return h('span', { key: i, style: { display: 'inline-flex', flexShrink: 0 }, 'data-lmo-model-slot': i + 1 },
+          hover(h('span', { 'data-lmo-health-state': state, 'aria-label': labelFor(row) + ' ' + label,
+            tabIndex: 0, style: itemStyle }, icon(row, i), indicator(state, color),
+          h('span', { style: { color, fontWeight: 500 } }, label)), info))
+      }
+      const measurements = actual.filter(call => value(call.rate) && Number(call.rate) > 0)
+      const rate = measurements.reduce((sum, call) => sum + Number(call.rate), 0)
+      const estimated = measurements.length < actual.length || measurements.some(call => call.estimated)
+      const speed = rateText(rate)
+      const stats = [
+        t('当前实时输出速率', 'Current live output rate') + ' ' + rateText(rate, estimated),
+        t('策略', 'Strategy') + ' ' + strategy,
+        t('调度等待', 'Waiting') + ' ' + number(health?.queued) + ' · ' + t('隔离', 'Quarantined') + ' ' + number(health?.quarantined),
+        ...actual.map(call => call.model + ' · ' + rateText(call.rate, call.estimated)),
+        ...observed.map(call => call.model + ' · ' + metrics(call, t('本轮', 'This turn'))),
+        ...last.map(call => call.model + ' · ' + metrics(call, t('上次', 'Last'))),
+      ].join('\n')
+      // Mirror the host InputBar root clearance and card cap; the input.dock slot itself spans the whole composer seat.
+      return h('div', { 'data-lmo-health-frame': true, style: { width: '100%', boxSizing: 'border-box', paddingInline: 'var(--dsh-composer-side-clearance, 16px)' } },
+        h('div', { 'data-lmo-health': true, style: { display: 'flex', justifyContent: 'flex-end', alignItems: 'center', width: '100%', maxWidth: 'var(--dsh-composer-card-max-width, 912px)', marginInline: 'auto',
+        minWidth: 0, gap: '2px 9px', flexWrap: 'wrap', whiteSpace: 'nowrap', padding: '2px 2px 0', boxSizing: 'border-box' } },
+        ...rows.map(chip),
+        hover(h('span', { 'data-lmo-live-tps': true, tabIndex: 0, 'aria-label': t('实时输出速率', 'Live output rate') + ' ' + speed,
+          style: { ...itemStyle, color: 'var(--dsw-alias-label-secondary, #b9c9dc)', fontWeight: 500 } }, speed), stats)))
     }
 
     function Activity({ callId, phase: toolPhase }: any) {
@@ -702,14 +688,8 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
           name: 'conversation.chat.turnTail', id: 'lmo-turn-model', inject: (sessionId: string) => ({ sessionId }),
         }, TurnModel))
-        ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
-          name: 'conversation.input.right', id: 'lmo-active-models',
-        }, RunningModels))
-        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
-          name: 'conversation.composer.dock', id: 'lmo-live-speed', order: -1,
-        }, LiveSpeed))
-        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
-          name: 'conversation.composer.dock', id: 'lmo-health-status', order: -2,
+        ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+          name: 'conversation.input.dock', id: 'lmo-health-status', order: 100,
         }, HealthStatus))
         ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
           name: 'tool.call.toolview', key: 'lmo_dispatch',
