@@ -72,12 +72,13 @@ test('recent severe wait and quarantine take precedence; snapshot never releases
   assert.throws(() => router.checkPending(), /ROUTE_QUARANTINED/)
 })
 
-test('composer health slot renders six distinct labels, current strategy, actual calls and missing metrics', async t => {
+test('upper composer health slot renders exactly two model indicators and one live rate with hover details', async t => {
   let renderHealth: any
   let current: any = null
   const nodes: any[] = []
+  const registered: any[] = []
   const host = globalThis as any
-  const language = host.navigator.language
+  const zh = host.navigator.language.toLowerCase().startsWith('zh')
   const react = {
     createElement(type: any, props: any, ...children: any[]) {
       const node = { type, props, children }; nodes.push(node); return node
@@ -86,34 +87,74 @@ test('composer health slot renders six distinct labels, current strategy, actual
     useState() { return [current, () => {}] },
   }
   const slots = { inject: (_: any, apply: any) => apply(), register: (meta: any, fn: any) => {
+    registered.push(meta)
     if (meta.id === 'lmo-health-status') renderHealth = fn
   } }
-  host.window = { __ModuleLoader__: { load: (module: any) => module.factory(() => react).apply({ slots }) } }
+  host.window = { __ModuleLoader__: { load: (module: any) =>
+    module.factory((key: string) => key === '@deepseek-ai/dsh-client-ui-primitives/client' ? { Tooltip: 'HostTooltip' } : react).apply({ slots }) } }
   t.after(() => { delete host.window })
   await import('../src/client.ts')
   assert.equal(typeof renderHealth, 'function')
-  const cases = [['healthy', '🟢', '健康', 'Healthy'], ['degraded', '🟡', '降级', 'Degraded'],
-    ['congested', '🟠', '拥堵', 'Congested'], ['severe', '🔴', '严重', 'Severe'],
-    ['unknown', '⚫', '未知', 'Unknown'], ['quarantine', '🔒', '隔离', 'Quarantine']]
-  for (const [state, icon, zh, en] of cases) {
+  assert.equal(registered.find(row => row.id === 'lmo-health-status').name, 'conversation.input.dock')
+  assert.ok(!registered.some(row => ['lmo-live-speed','lmo-active-models'].includes(row.id)))
+  const cases = [['healthy', '#39c77e', '健康', 'Healthy'], ['degraded', '#e5c04b', '降级', 'Degraded'],
+    ['congested', '#ff9c45', '拥堵', 'Congested'], ['severe', '#ff6269', '严重', 'Severe'],
+    ['unknown', '#a3afbf', '未知', 'Unknown'], ['quarantine', '#d4a8ff', '隔离', 'Quarantine']]
+  for (const [state, color, chinese, en] of cases) {
     current = { session: 'synthetic', health: { strategy: 'adaptive', quarantined: state === 'quarantine' ? 1 : 0,
-      models: [{ model: 'lead', role: 'lead', state, samples: 0 }], queued: 0 }, actual: [{ model: 'worker' }] }
+      models: [{ model: 'DeepSeek-V4.1-Flash', role: 'lead', state, samples: 0 }, { model: 'qwen38-fp8', role: 'worker', state: 'unknown', samples: 0 }], queued: 0 },
+      actual: [{ model: 'DeepSeek-V4.1-Flash', rate: 25, estimated: false }, { model: 'qwen38-fp8', rate: 46.2, estimated: true }] }
     nodes.length = 0
-    renderHealth({ sessionId: 'synthetic' })
+    const frame = renderHealth({ sessionId: 'synthetic' })
+    assert.equal(frame.props['data-lmo-health-frame'], true)
+    assert.equal(frame.props.style.paddingInline, 'var(--dsh-composer-side-clearance, 16px)')
+    assert.equal(frame.props.style.boxSizing, 'border-box')
+    assert.equal(frame.children.length, 1)
+    const root = frame.children[0]
+    assert.equal(root.props.style.maxWidth, 'var(--dsh-composer-card-max-width, 912px)')
+    assert.equal(root.props.style.marginInline, 'auto')
+    assert.equal(root.children.length, 3)
+    assert.equal(root.props.style.justifyContent, 'flex-end')
+    assert.equal(root.props.style.flexWrap, 'wrap')
     const strings = nodes.flatMap(node => node.children.filter((child: any) => typeof child === 'string'))
-    assert.ok(strings.includes(icon))
-    assert.ok(strings.includes(language.startsWith('zh') ? zh : en))
-    assert.ok(strings.some(s => s.includes('worker')))
-    assert.ok(strings.some(s => s.includes('TPS —')))
-    assert.ok(strings.some(s => s.includes(language.startsWith('zh') ? '动态' : 'Adaptive')))
+    assert.ok(nodes.some(n => n.props?.['data-lmo-health-state'] === state))
+    assert.ok(nodes.some(n => n.props?.style?.color === color))
+    if (state === 'quarantine') assert.ok(strings.includes('🔒'))
+    else assert.ok(nodes.some(n => n.props?.style?.backgroundColor === color && n.props?.style?.width === 7))
+    assert.equal(nodes.filter(n => n.props?.['data-lmo-model-icon']).length, 2)
+    assert.ok(strings.includes(zh ? chinese : en))
+    assert.ok(strings.includes('D') && strings.includes('Q'))
+    assert.ok(strings.includes('71.2 tok/s'))
+    assert.ok(!strings.includes('≈71.2 tok/s'))
+    assert.ok(!strings.some(s => s.includes('DeepSeek-V4.1-Flash') || s.includes('qwen38-fp8')))
+    const tip = nodes.filter(n => n.type === 'HostTooltip')
+    assert.equal(tip.length, 3)
+    assert.ok(tip.every(n => n.props.portal && n.props.side === 'top'))
+    assert.ok(tip[0].props.label.includes('DeepSeek-V4.1-Flash'))
+    assert.ok(tip[1].props.label.includes('qwen38-fp8'))
+    assert.ok(tip[2].props.label.includes('≈71.2 tok/s'))
+    assert.ok(tip[2].props.label.includes(zh ? '动态' : 'Adaptive'))
   }
   nodes.length = 0
   renderHealth({ sessionId: 'different' })
-  const strings = nodes.flatMap(node => node.children.filter((child: any) => typeof child === 'string'))
-  assert.ok(strings.includes('⚫'))
-  assert.ok(!strings.some(s => s.includes('worker')))
+  assert.ok(nodes.some(n => n.props?.['data-lmo-health-state'] === 'unknown'))
+  assert.ok(nodes.some(n => n.props?.['data-lmo-live-tps'] && n.children[0] === '— tok/s'))
+  const noSessionTips = nodes.filter(n => n.type === 'HostTooltip')
+  assert.ok(!noSessionTips.some(n => n.props.label.includes('qwen38-fp8')))
+  current = { session: 'synthetic', health: { strategy: 'classic', quarantined: 0,
+    models: [{ model: 'DeepSeek-V4.1-Flash', role: 'lead', state: 'unknown', samples: 0 },
+      { model: 'qwen38-fp8', role: 'worker', state: 'unknown', samples: 0 }] }, actual: [], observed: [],
+    last: [{ model: 'DeepSeek-V4.1-Flash', count: 1, requestMs: 13100, tokens: 22900, rate: 13.8 }] }
+  nodes.length = 0
+  renderHealth({ sessionId: 'synthetic' })
+  const finished = nodes.filter(n => n.type === 'HostTooltip')
+  assert.ok(finished[0].props.label.includes(zh ? '上次' : 'Last'))
+  assert.ok(finished[0].props.label.includes('DeepSeek-V4.1-Flash'))
+  assert.ok(finished[0].props.label.includes(zh ? '固定策略不采集' : 'Classic does not collect'))
+  assert.ok(finished[0].props.label.includes('13.1 s'))
+  assert.ok(finished[0].props.label.includes('22,900'))
+  assert.ok(nodes.some(n => n.props?.['data-lmo-live-tps'] && n.children[0] === '— tok/s'))
 })
-
 
 test('durable foreign pending is shown as quarantine even without configured models, without modifying the journal', async t => {
   const { mkdtemp, mkdir, writeFile, readFile, readdir, rm } = await import('node:fs/promises')

@@ -113,3 +113,43 @@ test('weights per-model speed by output time and keeps unmeasurable requests in 
     { model: 'empty', count: 1, requestMs: 0 },
   ])
 })
+
+test('recent completed calls remain visible without claiming live activity or sharing across sessions', () => {
+  let now = 100
+  const activity = new ModelActivity(() => now)
+  activity.startTurn('a', 1)
+  const request = activity.begin('a', 'lead', 'requested')
+  request.dispatched()
+  now = 200
+  request.observe({ model: 'actual-lead', choices: [{ delta: { content: 'ok' } }] })
+  request.end()
+  assert.deepEqual(activity.forSession('a'), [])
+  assert.deepEqual(activity.observedForSession('a'), [{ model: 'actual-lead', count: 1, requestMs: 100 }])
+  assert.equal(activity.recentForSession('a').length, 0)
+  activity.finishTurn('a', 1)
+  assert.deepEqual(activity.observedForSession('a'), [])
+  assert.deepEqual(activity.recentForSession('a'), [{ model: 'actual-lead', count: 1, requestMs: 100 }])
+  assert.deepEqual(activity.recentForSession('b'), [])
+  activity.startTurn('a', 2)
+  assert.deepEqual(activity.recentForSession('a'), [{ model: 'actual-lead', count: 1, requestMs: 100 }])
+  activity.discardTurn('a')
+  assert.deepEqual(activity.recentForSession('a'), [])
+})
+
+test('completed calls retain exact measured rate only, and recent session cache is bounded', () => {
+  let now = 0
+  const activity = new ModelActivity(() => now)
+  for (let i = 0; i < 129; i++) {
+    const session = 's' + i
+    activity.startTurn(session, 1)
+    const request = activity.begin(session, 'lead', 'lead')
+    request.dispatched()
+    request.observe({ choices: [{ delta: { content: 'start' } }], usage: { prompt_tokens: 100, completion_tokens: 0 } })
+    now += 1000
+    request.observe({ choices: [{ delta: { content: 'end' } }], usage: { prompt_tokens: 100, completion_tokens: 12 } })
+    request.end()
+    activity.finishTurn(session, 1)
+  }
+  assert.deepEqual(activity.recentForSession('s0'), [])
+  assert.deepEqual(activity.recentForSession('s128'), [{ model: 'lead', count: 1, requestMs: 1000, tokens: 112, rate: 12, estimated: false }])
+})
