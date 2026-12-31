@@ -1,4 +1,4 @@
-import { GatewayError, Router } from './router.ts'
+import { GatewayError, Router, refused, terminalReason } from './router.ts'
 export { GatewayError } from './router.ts'
 import type { Capability, Pool, Model } from './config.ts'
 import { PROTOCOL, type Endpoint } from './config.ts'
@@ -14,6 +14,22 @@ export type WireMessage = {
 export type Tool = { type: 'function'; function: { name: string; description: string; parameters: object } }
 export type Credentials = (endpoint: Endpoint) => Promise<string>
 export type ModelPacketObserver = (packet: unknown) => void
+
+// A length stop confirms termination, but cannot certify a complete answer.
+function checkQwenFinish(model: string, reason: unknown) {
+  if (reason === 'length' && /qwen/i.test(model)) throw new GatewayError('LMO_OUTPUT_TRUNCATED')
+}
+
+// Classic requests have no router permit. Track dispatch independently so a
+// local abort or broken response cannot be mistaken for a safe retry.
+function dispatchFailure(endpoint: Endpoint, sent: boolean, terminal: boolean, error: unknown) {
+  const status = error instanceof GatewayError ? error.status : undefined
+  return sent && !terminal && !refused(endpoint, status)
+    ? new GatewayError('LMO_UPSTREAM_UNKNOWN', status,
+      error instanceof GatewayError ? error.retryAfter : undefined,
+      error instanceof GatewayError ? error.detail : undefined)
+    : error
+}
 
 // Slow reasoning can still be healthy. Measure inactivity separately from total request time.
 export function progressBudget(parent?: AbortSignal, idleMs = 120_000, totalMs = 900_000) {
@@ -33,6 +49,34 @@ export function progressBudget(parent?: AbortSignal, idleMs = 120_000, totalMs =
   return { signal, progress, close, expired: () => total.aborted, timedOut: () => idle.signal.aborted || total.aborted }
 }
 
+// Never pass through a provider's error text, parameters, headers or prompt.
+async function refusalKind(reply: Response) {
+  const reader = reply.body?.getReader()
+  if (!reader) return 'UNKNOWN'
+  const timeout = AbortSignal.timeout(200)
+  const cancel = () => { void reader.cancel().catch(() => {}) }
+  timeout.addEventListener('abort', cancel, { once: true })
+  try {
+    const decoder = new TextDecoder()
+    let bytes = 0, text = ''
+    while (!timeout.aborted) {
+      const { value, done } = await reader.read()
+      if (done) break
+      bytes += value.byteLength
+      if (bytes > 8192) return 'UNKNOWN'
+      text += decoder.decode(value, { stream: true })
+    }
+    if (timeout.aborted) return 'UNKNOWN'
+    const error = JSON.parse(text + decoder.decode())?.error
+    for (const code of [error?.code, error?.type]) {
+      if (['invalid_request_error', 'unsupported_parameter', 'invalid_tool_calls',
+        'invalid_tool_call_id', 'context_length_exceeded', 'invalid_request'].includes(code)) return code
+    }
+  } catch { /* Diagnostic failure cannot change the HTTP refusal. */ }
+  finally { timeout.removeEventListener('abort', cancel); cancel() }
+  return 'UNKNOWN'
+}
+
 export class Gateway {
   readonly router: Router
   configure(pool: Pool) { this.router.configure(pool) }
@@ -45,7 +89,8 @@ export class Gateway {
   constructor(private readonly credential: Credentials, private readonly fetcher: typeof fetch = fetch,
     private readonly attribution: () => Record<string, string> = () => ({}), directory?: string) { this.router = new Router(directory) }
 
-  async request(endpoint: Endpoint, route: string, signal: AbortSignal, payload?: object, draftKey?: string, onDispatch?: () => void) {
+  async request(endpoint: Endpoint, route: string, signal: AbortSignal, payload?: object, draftKey?: string, onDispatch?: () => void,
+    permit?: Awaited<ReturnType<Router['acquire']>>) {
     if (endpoint.protocol !== PROTOCOL) throw new GatewayError('UNSUPPORTED_PROTOCOL')
     const key = draftKey || await this.credential(endpoint)
     if (!key) throw new GatewayError('MISSING_CREDENTIAL')
@@ -53,23 +98,27 @@ export class Gateway {
     const body = payload ? JSON.stringify(payload) : undefined
     let reply: Response
     try {
+      if (payload && !permit) this.router.checkPending()
       onDispatch?.()
       reply = await this.fetcher(endpoint.baseURL + route, {
         method: payload ? 'POST' : 'GET', redirect: 'error', signal,
-        headers: { ...this.attribution(), Authorization: `Bearer ${key}`, ...(payload ? { 'Content-Type': 'application/json' } : {}) },
+        headers: { ...this.attribution(), ...(permit?.requestId ? { 'X-Client-Request-Id': permit.requestId } : {}), Authorization: `Bearer ${key}`, ...(payload ? { 'Content-Type': 'application/json' } : {}) },
         body,
       })
     } catch (error) {
+      if (error instanceof GatewayError) throw error
       signal.throwIfAborted()
       throw new GatewayError('TRANSPORT')
     }
+    this.router.received(permit, reply.headers)
     if (reply.ok) return reply
-    await reply.body?.cancel()
+    const detail = reply.status === 400 && permit ? await refusalKind(reply) : undefined
+    if (!detail) void reply.body?.cancel().catch(() => {})
     const status = reply.status
     const seconds = Number(reply.headers.get('retry-after'))
     throw new GatewayError(status === 429 ? 'RATE_LIMIT' : status === 401 || status === 403 ? 'AUTH'
       : status === 408 ? 'TIMEOUT' : status >= 500 ? 'UPSTREAM' : 'BAD_REQUEST',
-    status, Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined)
+    status, Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined, detail)
   }
 
   async models(endpoint: Endpoint, signal: AbortSignal, key?: string): Promise<string[]> {
@@ -95,18 +144,21 @@ export class Gateway {
       ...(options.onProgress ? { stream: true, stream_options: { include_usage: true } } : {}),
     }
     const permit = await this.router.acquire(endpoint, payload, signal)
+    let sent = false, terminal = false
     let failure: unknown
     try {
       const reply = await this.request(endpoint, '/chat/completions', signal, payload, options.key, () => {
         this.router.dispatch(permit)
         options.onDispatch?.()
-      })
+        sent = true
+      }, permit)
       if (options.onProgress && reply.headers.get('content-type')?.includes('text/event-stream')) {
         let content = '', reasoning = '', finishReason: string | undefined, usage: unknown, responseModel: string | undefined
         const calls = new Map<number, WireCall>()
         try {
-          for await (const packet of this.packets(reply)) {
+          for await (const packet of this.packets(reply, permit)) {
             this.router.packet(permit, packet)
+            terminal ||= terminalReason(packet.choices?.[0]?.finish_reason)
             options.onPacket?.(packet)
             responseModel = modelIdFrom(packet.model) ?? responseModel
             usage = packet.usage ?? usage
@@ -133,6 +185,10 @@ export class Gateway {
           }
         } finally { options.onUsage?.(usage, responseModel) }
         const tool_calls = [...calls].sort(([a], [b]) => a - b).map(([, call]) => call)
+        if (!terminal || (permit && !permit.terminal)) throw new GatewayError('TRANSPORT')
+        // Buffered text callers inspect finishReason for their bounded recovery.
+        // A partial tool call must never reach those callers.
+        if (tool_calls.length) checkQwenFinish(model, finishReason)
         if (tool_calls.some(call => !call.id || !call.function.name)) throw new GatewayError('BAD_OUTPUT')
         return { message: { role: 'assistant', content: content || null,
           ...(reasoning ? { reasoning_content: reasoning } : {}), ...(tool_calls.length ? { tool_calls } : {}) },
@@ -140,37 +196,76 @@ export class Gateway {
       }
       const body = await reply.json()
       this.router.packet(permit, body)
+      terminal = terminalReason(body?.choices?.[0]?.finish_reason)
+      if (permit && !permit.terminal) throw new GatewayError('BAD_OUTPUT')
       options.onPacket?.({ model: body?.model, usage: body?.usage })
       const responseModel = modelIdFrom(body?.model)
       options.onUsage?.(body?.usage, responseModel)
       const choice = body?.choices?.[0]
       const message = choice?.message
+      if (!options.onProgress || message?.tool_calls?.length || typeof message?.content !== 'string') {
+        checkQwenFinish(model, choice?.finish_reason)
+      }
       if (!message || (typeof message.content !== 'string' && !Array.isArray(message.tool_calls))) {
         throw new GatewayError('BAD_OUTPUT')
       }
       return { message, usage: body.usage, finishReason: choice.finish_reason, responseModel }
-    } catch (error) { failure = error; throw error }
+    } catch (error) {
+      failure = error
+      throw dispatchFailure(endpoint, sent, permit?.terminal ?? terminal, error)
+    }
     finally { this.router.finish(permit, failure) }
   }
 
-  async *stream(endpoint: Endpoint, payload: object, signal: AbortSignal, key?: string, onDispatch?: () => void, kind?: Capability) {
+  async *stream(endpoint: Endpoint, payload: object, signal: AbortSignal, key?: string, onDispatch?: () => void, kind?: Capability,
+    validateTerminal?: () => void, adapterRejection?: () => unknown,
+    receipt?: (info: { requestId?: string; upstreamHash?: string; outcome: string; httpStatus?: number }) => void) {
     const permit = await this.router.acquire(endpoint, payload, signal, kind)
+    const model = (payload as { model?: string }).model ?? ''
+    let truncated = false
+    const qwen = /qwen/i.test(model)
+    let sent = false, terminal = false
     let failure: unknown
     try {
       const reply = await this.request(endpoint, '/chat/completions', signal,
         { ...payload, stream: true, stream_options: { include_usage: true } }, key, () => {
           this.router.dispatch(permit)
           onDispatch?.()
-        })
-      for await (const packet of this.packets(reply)) {
+          sent = true
+        }, permit)
+      for await (const packet of this.packets(reply, permit)) {
         this.router.packet(permit, packet)
+        terminal ||= terminalReason(packet.choices?.[0]?.finish_reason)
+        truncated ||= packet.choices?.[0]?.finish_reason === 'length'
+        // Drain usage and any malformed tail before classifying the terminal.
+        // Never publish a tool fragment from the truncating packet.
+        if (qwen && truncated && packet.choices?.length) {
+          if (packet.usage) yield { ...packet, choices: [] }
+          continue
+        }
         yield packet
       }
-    } catch (error) { failure = error; throw error }
-    finally { this.router.finish(permit, failure) }
+      if (!terminal || (permit && !permit.terminal)) throw new GatewayError('TRANSPORT')
+      if (truncated) checkQwenFinish(model, 'length')
+      // A wire-level terminal can still be rejected by the routed adapter.
+      // Validate while the permit is live, so a rejected result cannot train healthy latency.
+      validateTerminal?.()
+    } catch (error) {
+      failure = error
+      throw dispatchFailure(endpoint, sent, permit?.terminal ?? terminal, error)
+    }
+    finally {
+      const error = failure ?? adapterRejection?.()
+      this.router.finish(permit, error)
+      if (sent) {
+        const httpStatus = error instanceof GatewayError ? error.status : undefined
+        receipt?.({ requestId: permit?.requestId, upstreamHash: permit?.upstreamHash, httpStatus,
+          outcome: (permit?.terminal ?? terminal) ? 'terminal' : refused(endpoint, httpStatus) ? 'refused' : 'unknown' })
+      }
+    }
   }
 
-  private async *packets(reply: Response) {
+  private async *packets(reply: Response, permit?: Awaited<ReturnType<Router['acquire']>>) {
     if (!reply.body) throw new GatewayError('BAD_OUTPUT')
     const reader = reply.body.getReader()
     const decoder = new TextDecoder()
@@ -179,7 +274,7 @@ export class Gateway {
     try {
       while (true) {
         const { done, value } = await reader.read().catch(() => {
-          if (finished) return { done: true, value: undefined }
+          if (finished && !permit) return { done: true, value: undefined }
           throw new GatewayError('TRANSPORT', undefined, undefined, 'STREAM_READ_FAILED')
         })
         buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true })
@@ -195,12 +290,17 @@ export class Gateway {
           let packet
           try { packet = JSON.parse(content) } catch { throw new GatewayError('BAD_OUTPUT') }
           if (packet.error) throw new GatewayError('UPSTREAM')
+          if (permit && finished && packet.choices?.length) throw new GatewayError('BAD_OUTPUT')
           if (packet.choices?.some((choice: any) => choice.finish_reason)) finished = true
           yield packet
         }
         if (done) break
       }
       if (!finished) throw new GatewayError('TRANSPORT', undefined, undefined, 'STREAM_ENDED_WITHOUT_TERMINAL')
+    } catch (error) {
+      // A malformed tail is not a validated end of stream, even after finish_reason.
+      if (permit) permit.terminal = false
+      throw error
     } finally {
       await reader.cancel().catch(() => {})
       reader.releaseLock()

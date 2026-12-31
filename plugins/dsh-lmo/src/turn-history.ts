@@ -20,6 +20,10 @@ export type ModelAttempt = {
   firstTextMs?: number
   error?: string
   failureDetail?: string
+  requestId?: string
+  upstreamHash?: string
+  outcome?: string
+  httpStatus?: number
   retryAfter?: number
   usage?: ModelUsage
 }

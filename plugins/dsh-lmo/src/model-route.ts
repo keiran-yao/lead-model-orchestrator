@@ -49,9 +49,28 @@ export function harnessMessages(messages: readonly any[], system?: string, conte
   return result
 }
 
+function validateHistory(rows: WireMessage[]) {
+  const seen = new Set<string>(), pending = new Set<string>()
+  const invalid = () => { throw new LlmError('Unpaired tool history', 'INVALID_TOOL_HISTORY') }
+  for (const row of rows) {
+    if (row.role === 'tool') {
+      if (!row.tool_call_id || !pending.delete(row.tool_call_id)) invalid()
+      continue
+    }
+    if (pending.size) invalid()
+    for (const call of row.tool_calls ?? []) {
+      if (typeof call.id !== 'string' || !call.id.trim() || seen.has(call.id)) invalid()
+      seen.add(call.id)
+      pending.add(call.id)
+    }
+  }
+  if (pending.size) invalid()
+}
+
 export class LeadRoute extends LlmAdapter {
   private hedgeActive = false
   private readonly extra: ExtraAttempts
+  private readonly readRefused = new WeakSet<TurnTrace>()
 
   constructor(private readonly pool: () => Pool | undefined, private readonly gateway: Gateway,
     private readonly tasks: Tasks, private readonly turnFor: (session: string, signal: AbortSignal) => TurnTrace | undefined,
@@ -304,6 +323,10 @@ export class LeadRoute extends LlmAdapter {
       }
       if (!content) error ??= 'BAD_REPORT_OUTPUT'
     } catch (cause) {
+      if (cause instanceof GatewayError && cause.code === 'LMO_UPSTREAM_UNKNOWN') {
+        error = cause.code
+        throw new LlmError(cause.message, cause.code)
+      }
       error = options.signal?.aborted ? 'CANCELLED' : timeout.aborted ? 'TIMEOUT'
         : cause instanceof GatewayError ? cause.code : 'TRANSPORT'
       if (cause instanceof GatewayError) retryAfter = cause.retryAfter
@@ -354,6 +377,7 @@ export class LeadRoute extends LlmAdapter {
       return
     }
     trace.reportProgress = { stage: 'waiting' }
+    const assistStart = trace.attempts.length
     const draft = yield* waitWithReportAssist(
       signal => this.sendPrimary(pool, { ...options, signal }, trace, job),
       async signal => {
@@ -363,6 +387,11 @@ export class LeadRoute extends LlmAdapter {
       }, options.signal)
     if (draft) {
       options.signal?.throwIfAborted()
+      // The assist iterator drains the cancelled primary before returning.
+      // Its local abort alone does not authorize another primary request.
+      if (trace.attempts.slice(assistStart).some(row => row.outcome === 'unknown')) {
+        throw new LlmError('Report upstream termination unconfirmed', 'LMO_UPSTREAM_UNKNOWN')
+      }
       const worker = trace.attempts.findLast(row => row.phase === 'report-hedge')
       markReview(trace, 'hedged', worker?.responseModel ?? worker?.requestedModel)
       job.draft = draft
@@ -377,6 +406,7 @@ export class LeadRoute extends LlmAdapter {
     if (remaining <= 0) throw new LlmError(reportTimeoutMessage, reportTimeoutCode)
     const context = new Set<WireMessage>()
     const messages = harnessMessages(options.messages, options.system, context)
+    if (routed(pool)) validateHistory(messages)
     if (trace && !job && continuationIndex === undefined && !(routed(pool) && trace.readOnlyScope)) {
       const errors = new Set<string>(options.messages.filter((m: any) => m.role === 'tool' && m.isError).map((m: any) => m.toolCallId))
       assist(pool, trace, messages.filter(row => !context.has(row)), this.tasks,
@@ -439,7 +469,13 @@ export class LeadRoute extends LlmAdapter {
       ? snapshot.map((row, i) => i === lastSystem ? { ...row, content: (row.content ?? '') + '\n' + restriction } : row)
       : [{ role: 'system' as const, content: restriction }, ...snapshot]) : snapshot
     const workerPayload = { ...payload, messages: workerMessages, tools: scopedTools?.length ? scopedTools : undefined }
-    const selected = this.gateway.select(pool, { ...payload, remainingMs: left() }, 'read', undefined, workerPayload)
+    // Read capability alone does not certify tool history on a different backend.
+    // Apply the same gate to primary selection, serial backup and hedges.
+    const hasToolHistory = snapshot.some(row => row.role === 'tool' || row.tool_calls?.length)
+    const excluded = hasToolHistory
+      ? pool.workers.filter(m => m.verifiedToolHistory !== true) : []
+    const selected = this.readRefused.has(trace) ? pool.primary
+      : this.gateway.select(pool, { ...payload, remainingMs: left() }, 'read', excluded, workerPayload)
     const endpoint = (model: Model) => pool.endpoints.find(e => e.id === model.endpoint)!
     const branch = (model: Model, phase: ModelAttempt['phase']) => (signal: AbortSignal) => {
       const worker = model !== pool.primary
@@ -450,27 +486,54 @@ export class LeadRoute extends LlmAdapter {
         remaining, trace, undefined, undefined, phase, step)
     }
     const first = branch(selected, 'read-route')
+    // A paired read history can outlive the current tool catalog. Only a
+    // pre-publication HTTP refusal permits restoring the original primary payload.
+    const onRefusal = (error: any) => {
+      if ((!scoped && !hasToolHistory) || selected === pool.primary || this.readRefused.has(trace)
+        || error?.code !== 'BAD_REQUEST' || error.failure?.status !== 400 || left() <= 1000) return
+      this.readRefused.add(trace)
+      return branch(pool.primary, 'read-failover')
+    }
     if (tools?.length) {
       // Healthy primary keeps its full catalog and streams as usual. A worker
       // may only publish a fully validated result; no partial tool arguments.
       if (scoped && selected === pool.primary) { yield* first(options.signal); return }
-      const chunks = await Array.fromAsync(first(options.signal))
+      const chunks: any[] = []
+      try {
+        for await (const chunk of first(options.signal)) chunks.push(chunk)
+      } catch (error: any) {
+        options.signal.throwIfAborted()
+        if (error?.code === 'LMO_OUTPUT_TRUNCATED') {
+          // Count consumed tokens without publishing the rejected answer or tools.
+          const usage = chunks.findLast(chunk => chunk.type === 'usage')
+          if (usage) yield usage
+          throw error
+        }
+        const restore = onRefusal(error)
+        if (!restore) throw error
+        yield* restore(options.signal)
+        return
+      }
       for (const chunk of chunks) { options.signal.throwIfAborted(); yield chunk }
       return
     }
-    if (pool.strategy === 'adaptive' || !pool.baselineRequests || !pool.baselineTokens) {
-      yield* first(options.signal)
+    const serial = () => hasToolHistory && selected !== pool.primary
+      ? guardedRead(options.signal, first, onRefusal) : first(options.signal)
+    if (this.readRefused.has(trace) || pool.strategy === 'adaptive' || !pool.baselineRequests || !pool.baselineTokens) {
+      yield* serial()
       return
     }
     const cost = prefillCost(payload) + payload.max_tokens
-    const backup = pool.workers.find(m => m.capabilities?.includes('read') && m.contextWindow >= cost
+    const backup = pool.workers.find(m => !excluded.includes(m) && m.capabilities?.includes('read') && m.contextWindow >= cost
       && separate(endpoint(selected), endpoint(m)))
-    if (!backup) { yield* first(options.signal); return }
+    if (!backup) { yield* serial(); return }
     const budgetAtStart = left()
     const delay = this.gateway.router.hedgeDelay(pool, selected, backup, payload, budgetAtStart)
     yield* guardedRead(options.signal, first, (error: any) => {
-      // Only an explicit refusal or a trusted server hard bound permits serial retry.
-      if (!['RATE_LIMIT', 'LMO_SERVER_LIMIT'].includes(error.code) || left() <= 1000 || !this.extra.reserve(trace, cost)) return
+      const restore = onRefusal(error)
+      if (restore) return restore
+      // Elapsed deadlines are not authoritative cancellation receipts.
+      if (error.code !== 'RATE_LIMIT' || !endpoint(selected).verified429Refusal || left() <= 1000 || !this.extra.reserve(trace, cost)) return
       return branch(backup, 'read-failover')
     }, delay === undefined ? undefined : { delay, open: () => {
       if (left() <= 1000 || !this.gateway.router.canHedge(pool, selected, backup, payload, budgetAtStart)
@@ -502,6 +565,7 @@ export class LeadRoute extends LlmAdapter {
     let firstReasoningMs: number | undefined
     let nextIndex = continuationIndex ?? 0
     let recorded = false
+    let receipt: Pick<ModelAttempt, 'requestId' | 'upstreamHash' | 'outcome' | 'httpStatus'> = {}
     let failureDetail: string | undefined
     const recordAttempt = () => {
       if (recorded) return
@@ -510,11 +574,37 @@ export class LeadRoute extends LlmAdapter {
       clearTimeout(serverTimer)
       budget.close()
       const measuredUsage = running.end()
-      trace?.attempts.push({ phase, step, thinking: payload.chat_template_kwargs?.enable_thinking, requestedModel: pool.primary.id, responseModel, firstReasoningMs, firstTextMs, startedAt,
+      trace?.attempts.push({ ...receipt, phase, step, thinking: payload.chat_template_kwargs?.enable_thinking, requestedModel: pool.primary.id, responseModel, firstReasoningMs, firstTextMs, startedAt,
         elapsedMs: Date.now() - startedAt, usage: measuredUsage,
         error: errorCode ?? (options.signal?.aborted ? 'CANCELLED' : undefined), failureDetail })
     }
+    const strict = routed(pool)
+    // Do not expose executable fragments before Qwen's finish reason is known.
+    const bufferTools = strict || /qwen/i.test(pool.primary.id)
+    const priorIds = new Set(payload.messages.flatMap((m: WireMessage) => (m.tool_calls ?? []).map(c => c.id)))
     const blocks = new Map<string, { index: number; type: string; text: string; id?: string; name?: string }>()
+    let rejectedByAdapter: GatewayError | undefined
+    const rejectAdapterOutput = (code: string): never => {
+      const error = new GatewayError(code)
+      if (strict) rejectedByAdapter = error
+      throw error
+    }
+    const validateRoutedTerminal = () => {
+      if (strict) {
+        if (rejectedByAdapter) throw rejectedByAdapter
+        const calls = [...blocks.values()].filter(b => b.type === 'tool-call')
+        if ((stop === 'tool_calls') !== !!calls.length || new Set(calls.map(b => b.id)).size !== calls.length) {
+          throw new GatewayError('BAD_OUTPUT')
+        }
+        for (const call of calls) {
+          let args
+          try { args = JSON.parse(call.text || '{}') } catch { throw new GatewayError('BAD_OUTPUT') }
+          if (priorIds.has(call.id) || !call.name || !args || typeof args !== 'object' || Array.isArray(args)) throw new GatewayError('BAD_OUTPUT')
+        }
+        if (!calls.length && firstTextMs === undefined) throw new GatewayError('BAD_OUTPUT')
+      }
+      if (strict && (!terminal || !['stop', 'tool_calls'].includes(stop))) throw new GatewayError('BAD_OUTPUT')
+    }
     try {
       const dispatched = () => {
         running.dispatched()
@@ -523,7 +613,8 @@ export class LeadRoute extends LlmAdapter {
             endpoint.serverLimitMs + 1000)
         }
       }
-      for await (const packet of this.gateway.stream(endpoint, payload, budget.signal, undefined, dispatched, routePhase || learnRead ? 'read' : undefined)) {
+      for await (const packet of this.gateway.stream(endpoint, payload, budget.signal, undefined, dispatched, routePhase || learnRead ? 'read' : undefined,
+        strict ? validateRoutedTerminal : undefined, strict ? () => rejectedByAdapter : undefined, info => { receipt = info })) {
         budget.progress()
         running.observe(packet)
         responseModel = modelIdFrom(packet.model) ?? responseModel
@@ -533,7 +624,7 @@ export class LeadRoute extends LlmAdapter {
         if (choice.finish_reason) { stop = choice.finish_reason; terminal = true }
         const delta = choice.delta ?? {}
         if ((job || continuationIndex !== undefined || (routePhase && !payload.tools?.length)) && (delta.tool_calls?.length || delta.function_call || choice.finish_reason === 'tool_calls')) {
-          throw new GatewayError('UNEXPECTED_TOOL')
+          rejectAdapterOutput('UNEXPECTED_TOOL')
         }
         for (const [kind, value] of [['reasoning', delta.reasoning_content ?? delta.reasoning], ['text', delta.content]]) {
           let text = value
@@ -558,39 +649,40 @@ export class LeadRoute extends LlmAdapter {
           yield { type: kind === 'text' ? 'text-delta' : 'reasoning-delta', index: block.index, text }
         }
         for (const call of delta.tool_calls ?? []) {
-          if (routePhase && call.function?.name && !payload.tools?.some((t: any) => t.function.name === call.function.name)) {
-            throw new GatewayError('UNEXPECTED_TOOL')
+          if (strict && call.function?.name && !payload.tools?.some((t: any) => t.function.name === call.function.name)) {
+            rejectAdapterOutput('UNEXPECTED_TOOL')
           }
           const key = `tool-${call.index}`
           let block = blocks.get(key)
+          if (strict && (!Number.isSafeInteger(call.index) || call.index < 0 ||
+            ((!block || call.id !== undefined) && (typeof call.id !== 'string' || !call.id.trim())) ||
+            (call.function?.arguments !== undefined && typeof call.function.arguments !== 'string'))) {
+            // Drain to a known terminal without exposing malformed tool fragments.
+            rejectedByAdapter = new GatewayError('BAD_OUTPUT')
+            continue
+          }
           if (!block) {
-            if (typeof call.id !== 'string') throw new GatewayError('BAD_OUTPUT')
+            if (typeof call.id !== 'string') rejectAdapterOutput('BAD_OUTPUT')
             block = { index: nextIndex++, type: 'tool-call', id: call.id, text: '' }
             blocks.set(key, block)
-            yield { type: 'block-start', index: block.index, blockType: 'tool-call' }
+            if (!bufferTools) yield { type: 'block-start', index: block.index, blockType: 'tool-call' }
           }
+          if (strict && ((call.id !== undefined && call.id !== block.id) ||
+            (block.name && call.function?.name && block.name !== call.function.name))) rejectAdapterOutput('BAD_OUTPUT')
           const args = call.function?.arguments ?? ''
           block.name = call.function?.name ?? block.name
           block.text += args
-          yield { type: 'tool-call-delta', index: block.index, id: block.id, argumentsDelta: args,
+          if (!bufferTools) yield { type: 'tool-call-delta', index: block.index, id: block.id, argumentsDelta: args,
             ...(call.function?.name === undefined ? {} : { name: call.function.name }) }
         }
       }
-      if (routePhase) {
-        const calls = [...blocks.values()].filter(b => b.type === 'tool-call')
-        if ((stop === 'tool_calls') !== !!calls.length || new Set(calls.map(b => b.id)).size !== calls.length) {
-          throw new GatewayError('BAD_OUTPUT')
-        }
-        for (const call of calls) {
-          let args
-          try { args = JSON.parse(call.text || '{}') } catch { throw new GatewayError('BAD_OUTPUT') }
-          if (!args || typeof args !== 'object' || Array.isArray(args)) throw new GatewayError('BAD_OUTPUT')
-        }
-        if (!calls.length && firstTextMs === undefined) throw new GatewayError('BAD_OUTPUT')
-      }
-      if (routePhase && (!terminal || !['stop', 'tool_calls'].includes(stop))) throw new GatewayError('BAD_OUTPUT')
+      validateRoutedTerminal()
       if ((job || continuationIndex !== undefined || (routePhase && !payload.tools?.length)) && firstTextMs === undefined) throw new GatewayError('TRANSPORT')
       for (const block of blocks.values()) {
+        if (bufferTools && block.type === 'tool-call') {
+          yield { type: 'block-start', index: block.index, blockType: 'tool-call' }
+          yield { type: 'tool-call-delta', index: block.index, id: block.id, name: block.name, argumentsDelta: block.text || '{}' }
+        }
         if (block.type === 'tool-call' && !block.name) throw new GatewayError('BAD_OUTPUT')
         yield { type: 'block-end', index: block.index, block: block.type === 'tool-call'
           ? { type: block.type, id: block.id, name: block.name, arguments: block.text || '{}' }
@@ -603,6 +695,17 @@ export class LeadRoute extends LlmAdapter {
       if (options.signal?.aborted) {
         errorCode = options.signal.reason?.message === 'LMO_REPORT_REPLACED' ? 'LMO_REPORT_REPLACED' : 'CANCELLED'
         throw options.signal.reason
+      }
+      // Check before local deadlines, report recovery and answer continuation.
+      if (receipt.outcome === 'unknown' || error instanceof GatewayError && error.code === 'LMO_UPSTREAM_UNKNOWN') {
+        errorCode = 'LMO_UPSTREAM_UNKNOWN'
+        failureDetail = error instanceof GatewayError ? error.detail : undefined
+        throw new LlmError('Upstream termination unconfirmed. Automatic retry blocked.', errorCode)
+      }
+      if (error instanceof GatewayError && error.code === 'LMO_OUTPUT_TRUNCATED') {
+        errorCode = error.code
+        if (usage) yield { type: 'usage', usage }
+        throw new LlmError('Qwen output reached the token limit before completion', errorCode)
       }
       if (pool.adaptive && error instanceof GatewayError && error.code === 'RATE_LIMIT') {
         this.tasks.primaryRateLimit(endpoint, error.retryAfter)

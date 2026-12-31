@@ -51,35 +51,32 @@ function fixture(responses: string[], collected = true, controller = new AbortCo
   return { bodies, trace, activity, stream, controller }
 }
 
-test('resumes a truncated final answer using existing evidence and no tools', async () => {
+test('an unterminated final answer retains observed evidence but never starts a continuation', async () => {
   const usagePacket = 'data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 3 } }) + '\n\n'
   const run = fixture([packet({ content: 'A complete. B par' }) + usagePacket,
     packet({ content: 'tial completed. C complete.' }) + usagePacket + done])
   const chunks: any[] = []
-  for await (const chunk of run.stream) chunks.push(chunk)
-  assert.equal(run.bodies.length, 2)
-  assert.equal(run.bodies[1].tools, undefined)
-  assert.equal(run.bodies[1].tool_choice, 'none')
-  assert.deepEqual(run.bodies[1].messages[0], run.bodies[0].messages[0])
-  assert.ok(run.bodies[1].messages.some((row: any) => row.role === 'assistant' && row.content === 'A complete. B par'))
-  assert.match(run.bodies[1].messages.at(-1).content, /Do not call tools/)
-  assert.equal(chunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''),
-    'A complete. B partial completed. C complete.')
+  await assert.rejects(async () => { for await (const chunk of run.stream) chunks.push(chunk) },
+    { code: 'LMO_UPSTREAM_UNKNOWN' })
+  assert.equal(run.bodies.length, 1)
+  assert.equal(chunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'A complete. B par')
   const starts = chunks.filter(c => c.type === 'block-start').map(c => c.index)
   assert.equal(new Set(starts).size, starts.length)
-  assert.equal(chunks.filter(c => c.type === 'finish').length, 1)
-  assert.equal(chunks.find(c => c.type === 'usage').usage.inputTokens, 20)
-  assert.equal(chunks.find(c => c.type === 'usage').usage.outputTokens, 6)
-  assert.deepEqual(run.trace.attempts.map(a => [a.phase, a.error]),
-    [['after-collect', 'TRANSPORT'], ['final-resume', undefined]])
-  assert.equal(run.activity.finishTurn('session', 1)[0].count, 2)
+  assert.equal(chunks.filter(c => c.type === 'finish').length, 0)
+  assert.equal(chunks.filter(c => c.type === 'usage').length, 0)
+  assert.equal(run.trace.attempts[0].usage?.inputTokens, 10)
+  assert.equal(run.trace.attempts[0].usage?.outputTokens, 3)
+  assert.deepEqual(run.trace.attempts.map(a => [a.phase, a.error, a.outcome]),
+    [['after-collect', 'LMO_UPSTREAM_UNKNOWN', 'unknown']])
+  assert.equal(run.activity.finishTurn('session', 1)[0].count, 1)
   assert.equal(run.trace.attempts[0].failureDetail, 'STREAM_ENDED_WITHOUT_TERMINAL')
 })
 
-test('a second truncated answer stops after one continuation', async () => {
+test('a second truncated answer fixture is never requested after unknown termination', async () => {
   const run = fixture([packet({ content: 'First part.' }), packet({ content: 'Second part.' })])
-  await assert.rejects(async () => { for await (const _ of run.stream) {} }, { code: 'LMO_STREAM_INTERRUPTED' })
-  assert.equal(run.bodies.length, 2)
+  await assert.rejects(async () => { for await (const _ of run.stream) {} }, { code: 'LMO_UPSTREAM_UNKNOWN' })
+  assert.equal(run.bodies.length, 1)
+  assert.equal(run.trace.attempts[0].failureDetail, 'STREAM_ENDED_WITHOUT_TERMINAL')
 })
 
 test('cancellation never starts an answer continuation', async () => {
@@ -93,30 +90,41 @@ test('cancellation never starts an answer continuation', async () => {
 test('a partial tool call is never continued or replayed', async () => {
   const run = fixture([packet({ tool_calls: [{ index: 0, id: 'call', function: {
     name: 'lmo_dispatch', arguments: '{' } }] })])
-  await assert.rejects(async () => { for await (const _ of run.stream) {} }, { code: 'LMO_STREAM_INTERRUPTED' })
+  await assert.rejects(async () => { for await (const _ of run.stream) {} }, { code: 'LMO_UPSTREAM_UNKNOWN' })
   assert.equal(run.bodies.length, 1)
+  assert.equal(run.trace.attempts[0].outcome, 'unknown')
+  assert.equal(run.trace.attempts[0].failureDetail, 'STREAM_ENDED_WITHOUT_TERMINAL')
 })
 
-test('answers before collecting results keep their existing interruption behavior', async () => {
+test('answers before collecting results also block retry on unknown termination', async () => {
   const run = fixture([packet({ content: 'Partial.' })], false)
-  await assert.rejects(async () => { for await (const _ of run.stream) {} }, { code: 'LMO_STREAM_INTERRUPTED' })
+  await assert.rejects(async () => { for await (const _ of run.stream) {} }, { code: 'LMO_UPSTREAM_UNKNOWN' })
   assert.equal(run.bodies.length, 1)
+  assert.equal(run.trace.attempts[0].outcome, 'unknown')
+  assert.equal(run.trace.attempts[0].failureDetail, 'STREAM_ENDED_WITHOUT_TERMINAL')
 })
 
-test('a continuation that fails before text cannot trigger a full-step retry', async () => {
+test('a continuation that would fail before text is never sent after unknown termination', async () => {
   const run = fixture([packet({ content: 'First part.' }), ''])
-  await assert.rejects(async () => { for await (const _ of run.stream) {} }, { code: 'LMO_STREAM_INTERRUPTED' })
-  assert.equal(run.bodies.length, 2)
+  await assert.rejects(async () => { for await (const _ of run.stream) {} }, { code: 'LMO_UPSTREAM_UNKNOWN' })
+  assert.equal(run.bodies.length, 1)
+  assert.equal(run.trace.attempts[0].outcome, 'unknown')
+  assert.equal(run.trace.attempts[0].failureDetail, 'STREAM_ENDED_WITHOUT_TERMINAL')
 })
 
-test('a socket failure before a terminal packet is identified for recovery', async () => {
-  const gateway = new Gateway(async () => 'test', async () => new Response(new ReadableStream({
-    start(controller) { controller.enqueue(Buffer.from(packet({ content: 'Partial.' }))) },
-    pull(controller) { controller.error(new Error('socket closed')) },
-  })))
+test('a socket failure before a terminal packet retains detail and blocks retry', async () => {
+  let sends = 0
+  const gateway = new Gateway(async () => 'test', async () => {
+    sends++
+    return new Response(new ReadableStream({
+      start(controller) { controller.enqueue(Buffer.from(packet({ content: 'Partial.' }))) },
+      pull(controller) { controller.error(new Error('socket closed')) },
+    }))
+  })
   await assert.rejects(async () => {
     for await (const _ of gateway.stream(pool.endpoints[0], {}, new AbortController().signal)) {}
-  }, { code: 'TRANSPORT', detail: 'STREAM_READ_FAILED' })
+  }, { code: 'LMO_UPSTREAM_UNKNOWN', detail: 'STREAM_READ_FAILED' })
+  assert.equal(sends, 1)
 })
 
 test('a socket failure after a finish reason keeps the completed answer', async () => {

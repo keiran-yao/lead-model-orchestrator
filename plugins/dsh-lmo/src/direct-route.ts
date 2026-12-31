@@ -48,11 +48,13 @@ export async function* streamDirect(gateway: Gateway, endpoint: Endpoint, model:
   const started = Date.now()
   let responseModel: string | undefined, firstTextMs: number | undefined
   let retryAfter: number | undefined
+  let unknown = false
   let content = '', usage: ReturnType<typeof usageFrom>, error: string | undefined, stop = 'stop'
   try {
     for await (const packet of gateway.stream(endpoint, { model: model.id,
       messages: [{ role: 'system', content: directInstruction }, { role: 'user', content: input }],
-      max_tokens: maxTokens }, budget.signal, undefined, onDispatch)) {
+      max_tokens: maxTokens }, budget.signal, undefined, onDispatch, undefined, undefined, undefined,
+      info => { unknown = info.outcome === 'unknown' })) {
       budget.signal.throwIfAborted()
       budget.progress()
       onPacket?.(packet)
@@ -86,6 +88,18 @@ export async function* streamDirect(gateway: Gateway, endpoint: Endpoint, model:
       : cause instanceof GatewayError ? cause.code : 'TRANSPORT'
     if (cause instanceof GatewayError) retryAfter = cause.retryAfter
     if (signal?.aborted) throw signal.reason
+    if (cause instanceof GatewayError && cause.code === 'LMO_UPSTREAM_UNKNOWN') {
+      error = cause.code
+      throw cause
+    }
+    if (unknown) {
+      error = 'LMO_UPSTREAM_UNKNOWN'
+      throw new GatewayError(error)
+    }
+    if (cause instanceof GatewayError && cause.code === 'LMO_OUTPUT_TRUNCATED') {
+      error = cause.code
+      throw cause
+    }
     if (firstTextMs === undefined && ['RATE_LIMIT', 'TIMEOUT', 'TRANSPORT', 'UPSTREAM', 'UNEXPECTED_TOOL'].includes(error)) {
       return error
     }

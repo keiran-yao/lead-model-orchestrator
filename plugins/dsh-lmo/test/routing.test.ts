@@ -33,7 +33,7 @@ test('only admits an explicit, self-contained text transformation', () => {
 })
 
 test('direct reservations share slots and cooldown with worker jobs', async () => {
-  const gateway = new Gateway(async () => 'synthetic')
+  const gateway = new Gateway(async () => 'synthetic', async () => { throw new Error('Unmocked fetch forbidden') })
   let startJob!: () => void
   const started = new Promise<void>(resolve => { startJob = resolve })
   const tasks = new Tasks(gateway, undefined, async (_session, _endpoint, _model, _messages, signal) => {
@@ -67,7 +67,7 @@ test('direct reservations share slots and cooldown with worker jobs', async () =
 })
 
 test('direct reservation learns recent first output times and only considers fitting models', () => {
-  const tasks = new Tasks(new Gateway(async () => 'synthetic'))
+  const tasks = new Tasks(new Gateway(async () => 'synthetic', async () => { throw new Error('Unmocked fetch forbidden') }))
   for (const model of policy.workers) {
     for (let i = 0; i < 3; i++) {
       const route = tasks.reserveDirect(policy, candidate => candidate === model)!
@@ -86,15 +86,17 @@ function sse(packets: object[], done = true) {
     + (done ? 'data: [DONE]\n\n' : ''), { headers: { 'content-type': 'text/event-stream' } })
 }
 
-async function attempt(reply: Response, signal?: AbortSignal) {
+async function attempt(reply: Response, signal?: AbortSignal, target: typeof endpoint & { verified429Refusal?: boolean } = endpoint) {
   let request: any
+  let sends = 0
   const gateway = new Gateway(async () => 'synthetic', async (_url, options) => {
+    sends++
     request = JSON.parse(String(options?.body))
     return reply
   })
   const results: ModelAttempt[] = []
   const events: any[] = []
-  const stream = streamDirect(gateway, endpoint, policy.workers[0], '提取姓名：王明', 256, signal,
+  const stream = streamDirect(gateway, target, policy.workers[0], '提取姓名：王明', 256, signal,
     result => results.push(result))
   let fallback: string | undefined
   let error: unknown
@@ -105,7 +107,7 @@ async function attempt(reply: Response, signal?: AbortSignal) {
       events.push(chunk.value)
     }
   } catch (cause) { error = cause }
-  return { request, events, fallback, error, results }
+  return { request, events, fallback, error, results, sends }
 }
 
 test('streams only the present request and records the gateway model and first text', async () => {
@@ -124,33 +126,69 @@ test('streams only the present request and records the gateway model and first t
   assert.equal(missing.results[0].requestedModel, 'qwen-a')
 })
 
-test('only signals a fallback before text, and cancellation never switches', async () => {
-  const limited = await attempt(new Response(null, { status: 429, headers: { 'retry-after': '3' } }))
-  assert.equal(limited.fallback, 'RATE_LIMIT')
+test('unverified refusal and unterminated output never fall back; verified refusal and cancellation keep their contract', async () => {
+  const rateLimited = () => new Response(null, { status: 429, headers: { 'retry-after': '3' } })
+  const limited = await attempt(rateLimited())
+  assert.equal(limited.fallback, undefined)
+  assert.equal((limited.error as GatewayError).code, 'LMO_UPSTREAM_UNKNOWN')
   assert.equal(limited.results[0].retryAfter, 3000)
+  assert.equal(limited.results[0].error, 'LMO_UPSTREAM_UNKNOWN')
   assert.deepEqual(limited.events, [])
+  assert.equal(limited.sends, 1)
+  const verified = await attempt(rateLimited(), undefined, { ...endpoint, verified429Refusal: true })
+  assert.equal(verified.fallback, 'RATE_LIMIT')
+  assert.equal(verified.error, undefined)
+  assert.equal(verified.results[0].retryAfter, 3000)
+  assert.deepEqual(verified.events, [])
+  assert.equal(verified.sends, 1)
+  // Verify preserved HTTP metadata at the gateway boundary; direct-route records retryAfter.
+  let gatewaySends = 0
+  const gateway = new Gateway(async () => 'synthetic', async () => { gatewaySends++; return rateLimited() })
+  await assert.rejects(async () => {
+    for await (const _ of gateway.stream(endpoint, {}, new AbortController().signal)) {}
+  }, { code: 'LMO_UPSTREAM_UNKNOWN', status: 429, retryAfter: 3000 })
+  assert.equal(gatewaySends, 1)
   const tool = await attempt(sse([{ choices: [{ delta: { tool_calls: [{ index: 0 }] } }] }]))
-  assert.equal(tool.fallback, 'UNEXPECTED_TOOL')
+  assert.equal(tool.fallback, undefined)
+  assert.equal((tool.error as GatewayError).code, 'LMO_UPSTREAM_UNKNOWN')
+  assert.equal(tool.results[0].error, 'LMO_UPSTREAM_UNKNOWN')
+  assert.equal(tool.sends, 1)
+  assert.deepEqual(tool.events, [])
   const broken = await attempt(sse([{ choices: [{ delta: { content: 'partial' } }] }], false))
   assert.equal(broken.fallback, undefined)
   assert.equal(broken.events.some(row => row.type === 'text-delta'), true)
-  assert.equal((broken.error as GatewayError).code, 'LMO_STREAM_INTERRUPTED')
+  assert.equal(broken.events.some(row => row.type === 'finish'), false)
+  assert.equal((broken.error as GatewayError).code, 'LMO_UPSTREAM_UNKNOWN')
+  assert.equal(broken.results[0].error, 'LMO_UPSTREAM_UNKNOWN')
+  assert.equal(broken.sends, 1)
   const cancelled = await attempt(sse([]), AbortSignal.abort())
   assert.equal(cancelled.fallback, undefined)
   assert.equal(cancelled.results[0].error, 'CANCELLED')
+  assert.equal(cancelled.sends, 0)
+  // The adapter must preserve diagnostic metadata as well as blocking retry.
+  assert.deepEqual({
+    directEofDetail: (broken.error as GatewayError).detail,
+    direct429Status: (limited.error as GatewayError).status,
+    direct429RetryAfter: (limited.error as GatewayError).retryAfter,
+  }, { directEofDetail: 'STREAM_ENDED_WITHOUT_TERMINAL', direct429Status: 429, direct429RetryAfter: 3000 })
 })
 
-test('reports stalled direct calls as timeouts before emitting text', async () => {
+test('reports a dispatched stalled direct call as unknown before emitting text', async () => {
+  let sends = 0
+  let timeoutObserved = false
   const gateway = new Gateway(async () => 'synthetic', async (_url, options) => new Promise((_, reject) => {
-    options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), { once: true })
+    sends++
+    options?.signal?.addEventListener('abort', () => { timeoutObserved = true; reject(options.signal?.reason) }, { once: true })
   }))
   const seen: ModelAttempt[] = []
   const keepAlive = setTimeout(() => {}, 1000)
   try {
     const stream = streamDirect(gateway, endpoint, policy.workers[0], '提取姓名：王明', 256, undefined,
       result => seen.push(result), 5, 500)
-    assert.deepEqual(await stream.next(), { done: true, value: 'TIMEOUT' })
-    assert.equal(seen[0].error, 'TIMEOUT')
+    await assert.rejects(stream.next(), { code: 'LMO_UPSTREAM_UNKNOWN' })
+    assert.equal(seen[0].error, 'LMO_UPSTREAM_UNKNOWN')
+    assert.equal(sends, 1)
+    assert.equal(timeoutObserved, true)
   } finally { clearTimeout(keepAlive) }
 })
 
@@ -165,7 +203,7 @@ test('reads turn metadata after reopen without recording user input or returning
           startedAt: Date.now() - 80, elapsedMs: 65, firstReasoningMs: 4, firstTextMs: 11 },
         { phase: 'after-collect', requestedModel: 'deepseek', startedAt: Date.now() - 15, elapsedMs: 10 },
       ] }
-    const tasks = new Tasks(new Gateway(async () => 'synthetic'))
+    const tasks = new Tasks(new Gateway(async () => 'synthetic', async () => { throw new Error('Unmocked fetch forbidden') }))
     await history.finish(trace, tasks)
     const reopened = new TurnHistory(dir)
     const saved = await reopened.read('one', 1)

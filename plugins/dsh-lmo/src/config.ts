@@ -11,9 +11,9 @@ export type Capability = typeof CAPABILITIES[number]
 export type Strategy = 'classic' | 'adaptive' | 'resilient' | 'advanced'
 export const ROUTING_DEFAULTS = { strategy: 'classic', prefillLimit: 64_000, deadlineMs: 900_000,
   baselineTokens: 0, baselineRequests: 0 } as const
-export type Model = { id: string; endpoint: string; contextWindow: number; capabilities?: Capability[] }
+export type Model = { id: string; endpoint: string; contextWindow: number; verifiedToolHistory?: boolean; capabilities?: Capability[] }
 export type Endpoint = { id: string; name: string; baseURL: string; protocol: typeof PROTOCOL; provider?: string
-  gatewayGroup?: string; computeGroup?: string; independent?: boolean; cancelSafe?: boolean; serverLimitMs?: number }
+  gatewayGroup?: string; computeGroup?: string; independent?: boolean; cancelSafe?: boolean; verified429Refusal?: boolean; serverLimitMs?: number }
 export const CODE_TIMEOUT_MINUTES = 15
 export const PRIMARY_MAX_TOKENS = 16_384
 export type Mode = 'balanced' | 'proactive' | 'conservative' | 'primary'
@@ -68,7 +68,7 @@ export function parsePool(input: unknown): Pool {
   const endpoints = value.endpoints.map(row => {
     const entry = asObject(row)
     if (entry.protocol !== PROTOCOL) throw new Error('Select OpenAI Chat Completions')
-    for (const field of ['independent', 'cancelSafe']) {
+    for (const field of ['independent', 'cancelSafe', 'verified429Refusal']) {
       if (entry[field] !== undefined && typeof entry[field] !== 'boolean') throw new Error(`Invalid ${field}`)
     }
     return {
@@ -79,6 +79,7 @@ export function parsePool(input: unknown): Pool {
       ...(entry.computeGroup === undefined ? {} : { computeGroup: group(entry.computeGroup) }),
       ...(entry.independent === undefined ? {} : { independent: entry.independent }),
       ...(entry.cancelSafe === undefined ? {} : { cancelSafe: entry.cancelSafe }),
+      ...(entry.verified429Refusal === true ? { verified429Refusal: true } : {}),
       ...(entry.serverLimitMs === undefined ? {} : { serverLimitMs: integer(entry.serverLimitMs, 'serverLimitMs', 1000, 86_400_000) }),
     } as Endpoint
   })
@@ -102,10 +103,13 @@ export function parsePool(input: unknown): Pool {
     if (typeof contextWindow !== 'number' || !Number.isSafeInteger(contextWindow) || contextWindow < 4096) {
       throw new Error('Invalid model context window')
     }
+    if (entry.verifiedToolHistory !== undefined && typeof entry.verifiedToolHistory !== 'boolean')
+      throw new Error('Invalid verifiedToolHistory')
     const caps = entry.capabilities
     if (caps !== undefined && (!Array.isArray(caps) || caps.some(cap => !CAPABILITIES.includes(cap)) ||
       new Set(caps).size !== caps.length)) throw new Error('Invalid model capabilities')
     return { endpoint, id: bounded(entry.id, 200, 'model ID'), contextWindow,
+      ...(entry.verifiedToolHistory === true ? { verifiedToolHistory: true } : {}),
       ...(caps === undefined ? {} : { capabilities: [...caps as Capability[]] }) }
   }
   if (!Array.isArray(value.workers) || !value.workers.length || value.workers.length > 16) {

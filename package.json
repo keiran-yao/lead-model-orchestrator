@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-lmo",
-  "version": "1.5.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "description": "Language Model Orchestrator for DeepSeek Harness. Adaptive routing, source evidence and isolated patches.",

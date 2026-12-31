@@ -28,7 +28,7 @@ export function meterWorkerCalls(ctx: any, gateway: Gateway, activity?: ModelAct
         running?.end()
         if (usage) yield { type: 'usage', usage }
       }
-      yield { type: 'finish', reason: { kind: 'stop' },
+      yield { type: 'finish', reason: { kind: result.finishReason === 'length' ? 'max-tokens' : 'stop' },
         replayState: { response: { responseModel: result.responseModel ?? model.id } } }
     })
     for await (const _chunk of stream) { /* Consume metering without reassembling a second worker reply. */ }

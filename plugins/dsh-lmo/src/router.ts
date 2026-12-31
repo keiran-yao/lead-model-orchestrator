@@ -1,7 +1,16 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { readdirSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ROUTING_DEFAULTS, type Capability, type Endpoint, type Model, type Pool } from './config.ts'
 import { identity } from './scheduling.ts'
+
+export function terminalReason(reason: unknown) {
+  return typeof reason === 'string' && ['stop', 'length', 'tool_calls', 'content_filter', 'function_call'].includes(reason)
+}
+
+export function refused(endpoint: Endpoint, status?: number) {
+  return status === 400 || status === 401 || status === 403 || (status === 429 && endpoint.verified429Refusal === true)
+}
 
 export class GatewayError extends Error {
   constructor(readonly code: string, readonly status?: number, readonly retryAfter?: number, readonly detail?: string) {
@@ -57,6 +66,7 @@ type Group = {
 }
 type Permit = {
   groups: Group[]; cost: number; reserved: number; endpoint: Endpoint; profile: Profile
+  requestId?: string; upstreamHash?: string; acceptedFinish?: boolean; answer?: boolean
   started?: number; first?: number; usage?: number; terminal?: boolean
 }
 const enabled = (pool?: Pool) => !!pool?.strategy && pool.strategy !== 'classic'
@@ -79,8 +89,64 @@ export class Router {
   private decisions = 0
   private hedgeAt = -Infinity
 
+  private readonly live = new Set<string>()
+  private readonly held = new Map<string, () => void>()
+  private readonly journal?: string
+
+  // Write before dispatch. Foreign live requests and process crashes both fail closed.
+  // A shared state directory is the isolation boundary for non-classic traffic.
+  private pendingCount() {
+    return this.journal && existsSync(this.journal)
+      ? readdirSync(this.journal).filter(file => file.endsWith('.json') && !this.live.has(file.slice(0, -5))).length : 0
+  }
+
+  checkPending() {
+    if (this.quarantined || this.pendingCount())
+      throw new GatewayError('ROUTE_QUARANTINED')
+  }
+
+  private persist(id: string, endpoint: Endpoint, upstreamHash?: string) {
+    if (!this.journal) return
+    mkdirSync(this.journal, { recursive: true })
+    const file = join(this.journal, id + '.json')
+    const data = JSON.stringify({ id, endpoint: identity(endpoint.baseURL), upstreamHash })
+    if (!upstreamHash) writeFileSync(file, data, { flag: 'wx', mode: 0o600, flush: true })
+    else {
+      writeFileSync(file + '.tmp', data, { flag: 'wx', mode: 0o600, flush: true })
+      renameSync(file + '.tmp', file)
+    }
+  }
+
+  received(permit: Permit | undefined, headers: Headers) {
+    const upstream = headers.get('x-request-id') || headers.get('request-id')
+    if (permit?.requestId && upstream && upstream.length <= 256) {
+      permit.upstreamHash = identity(upstream)
+      this.persist(permit.requestId, permit.endpoint, permit.upstreamHash)
+    }
+  }
+
+  // Only a trusted backend adapter can supply authoritative status. Never infer it
+  // from elapsed time, client cancellation or an acknowledgement of receipt.
+  async reconcile(id: string, endpoint: Endpoint, lookup: (localId: string) => Promise<{
+    requestId: string; state: string
+  }>) {
+    if (!this.journal || !/^[a-f0-9-]{36}$/.test(id) || this.live.has(id)) return false
+    const file = join(this.journal, id + '.json')
+    if (!existsSync(file)) return false
+    const record = JSON.parse(readFileSync(file, 'utf8'))
+    if (record.id !== id || record.endpoint !== identity(endpoint.baseURL) || !record.upstreamHash) return false
+    const result = await lookup(id)
+    if (!result.requestId || identity(result.requestId) !== record.upstreamHash ||
+      !['cancelled', 'completed', 'failed'].includes(result.state) || !existsSync(file)) return false
+    unlinkSync(file)
+    this.held.get(id)?.()
+    this.held.delete(id)
+    return true
+  }
+
   constructor(directory?: string, private readonly now = () => performance.now()) {
     this.bank = new TokenBank(directory)
+    if (directory) this.journal = join(directory, 'routing-pending')
   }
 
   configure(pool: Pool) { this.pool = pool }
@@ -208,6 +274,7 @@ export class Router {
 
   async acquire(endpoint: Endpoint, input: object, signal: AbortSignal, kind?: Capability): Promise<Permit | undefined> {
     const pool = this.pool
+    this.checkPending()
     if (!pool || !enabled(pool)) return
     const payload = input as Payload
     const cost = prefillCost(input)
@@ -223,6 +290,7 @@ export class Router {
     for (;;) {
       signal.throwIfAborted()
       const now = this.now()
+      this.checkPending()
       if (now >= deadline) throw new GatewayError('TIMEOUT')
       if (groups.every(g => g.active < g.cap && g.prefill + cost <= maxCost && g.until <= now)) break
       if (groups.some(g => g.quarantined >= g.cap)) throw new GatewayError('ROUTE_QUARANTINED')
@@ -254,6 +322,19 @@ export class Router {
 
   dispatch(permit?: Permit) {
     if (!permit) return
+    this.checkPending()
+    const id = randomUUID()
+    this.persist(id, permit.endpoint)
+    this.live.add(id)
+    // Two processes may both have passed the first check. Publish our marker
+    // first, then inspect the directory again before either can reach fetch.
+    try { this.checkPending() }
+    catch (error) {
+      this.live.delete(id)
+      if (this.journal) unlinkSync(join(this.journal, id + '.json'))
+      throw error
+    }
+    permit.requestId = id
     this.dispatched++
     permit.started = this.now()
   }
@@ -265,7 +346,11 @@ export class Router {
     if (part?.content?.trim?.() || part?.reasoning?.trim?.() || part?.reasoning_content?.trim?.() || part?.tool_calls?.length) {
       permit.first ??= this.now()
     }
-    if (choice?.finish_reason) permit.terminal = true
+    if (part?.content?.trim?.() || part?.tool_calls?.length) permit.answer = true
+    if (choice?.finish_reason) {
+      permit.terminal = terminalReason(choice.finish_reason)
+      permit.acceptedFinish = ['stop', 'tool_calls'].includes(choice.finish_reason)
+    }
     const usage = packet?.usage
     if (Number.isSafeInteger(usage?.prompt_tokens) && Number.isSafeInteger(usage?.completion_tokens)
       && usage.prompt_tokens >= 0 && usage.completion_tokens >= 0) permit.usage = usage.prompt_tokens + usage.completion_tokens
@@ -276,9 +361,10 @@ export class Router {
     const { groups, cost, reserved, endpoint, started, profile } = permit
     const at = this.now()
     const failure = error instanceof GatewayError ? error : undefined
-    const rejected = !!failure?.status && failure.status < 500 && failure.status !== 408
+    const rejected = refused(endpoint, failure?.status)
     const uncertain = started !== undefined && !permit.terminal && !rejected
-    const healthy = !error && permit.terminal && permit.first !== undefined
+    const healthy = !error && permit.acceptedFinish && permit.answer && permit.first !== undefined
+    if (permit.requestId) this.live.delete(permit.requestId)
     if (started !== undefined) {
       const first = (permit.first ?? at) - started
       if (healthy) {
@@ -324,10 +410,11 @@ export class Router {
       this.quarantined++
       for (const g of groups) g.quarantined++
       this.waiters.forEach(wake => wake())
-      // Local timeouts never prove that inference stopped. Only a declared server-side
-      // bound (including queueing) permits automatic release after an unknown outcome.
-      if (endpoint.serverLimitMs) setTimeout(release, endpoint.serverLimitMs).unref()
-    } else release()
+      if (this.journal && permit.requestId) this.held.set(permit.requestId, release)
+    } else {
+      release()
+      if (this.journal && permit.requestId) unlinkSync(join(this.journal, permit.requestId + '.json'))
+    }
     if (reserved && !uncertain) {
       const charged = started === undefined || rejected ? 0 : permit.usage ?? reserved
       if (charged !== reserved) this.bank.adjust(reserved - charged)
@@ -336,7 +423,7 @@ export class Router {
 
   stats() {
     const now = this.now()
-    return { active: this.active, queued: this.waiters.size, quarantined: this.quarantined, prefill: this.prefill,
+    return { active: this.active, queued: this.waiters.size, quarantined: Math.max(this.quarantined, this.pendingCount()), prefill: this.prefill,
       dispatched: this.dispatched, switches: this.switches, throttles: this.throttles,
       groups: [...this.groups.values()].map(g => ({ id: g.id, active: g.active, cap: g.cap, prefill: g.prefill,
         quarantined: g.quarantined, cooldownMs: Math.ceil(Math.max(0, g.until - now)) })),

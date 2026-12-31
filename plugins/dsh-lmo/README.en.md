@@ -2,20 +2,20 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-Select **LMO-1.5** in the Harness model selector to keep native streaming with a lead model. The lead can delegate independent tasks to worker models, read and review their results, and complete the delivery. The plugin targets Windows desktop `0.3.0-rc.2` and uses OpenAI Chat Completions.
+Select **LMO-2.0** in the Harness model selector to keep native streaming with a lead model. The lead can delegate independent tasks to worker models, read and review their results, and complete the delivery. The plugin targets Windows desktop `0.3.0-rc.2` and uses OpenAI Chat Completions.
 
-## Language Model Orchestrator 1.5.0
+## Language Model Orchestrator 2.0.0
 
 Adaptive routing prefers the healthy lead by default and selects an authorized alternative only on resource, recent severe delay, or measured performance evidence. For a host-verified read-only DSH session, the substitute receives only the established read-tool allowlist; the lead retains the full tool catalog. Writable or unknown scopes remain conservative. Qwen workers disable thinking for simple extraction and single-field readbacks. Analysis retains thinking. Read-only tool histories must be paired and private reasoning stays on the original route.
 
-Choose A for existing behavior. B enables single-send scheduling and shared limits. Mark workers as read-capable only after verifying access and model compatibility. C permits a pre-output handoff to a verified independent worker on refusal or expiry of a trusted server bound. D also allows a delayed hedge for tool-free requests. Both extra paths require positive per-task baseline tokens and request counts. A zero token baseline disables the total cap. Never mark unknown isolation or cancellation as verified. Ordinary steps with write tools stay on the lead. The legacy direct/report retry flows run only in A. Use Refresh snapshot to inspect live groups and queue state.
+Choose A for existing behavior. B enables single-send scheduling and shared limits. Mark workers as read-capable only after verifying access and model compatibility. C permits a pre-output handoff to a verified independent worker after a verified refusal. D also allows a delayed hedge for tool-free requests. Both extra paths require positive per-task baseline tokens and request counts. A zero token baseline disables the total cap. Never mark unknown isolation or cancellation as verified. Ordinary steps with write tools stay on the lead. The legacy direct/report retry flows run only in A. Use Refresh snapshot to inspect live groups and queue state.
 
 ## Installation and setup
 
-1. Copy `dsh-lmo-1.5.0.tgz` from the offline bundle. In Harness, open Plugins → Add plugin, enter the archive's full path, and install it. Enable it immediately to use it in the current window. After updating an installed plugin through the CLI, refresh the desktop Plugins page and confirm the running version in its details.
+1. Copy `dsh-lmo-2.0.0.tgz` from the offline bundle. In Harness, open Plugins → Add plugin, enter the archive's full path, and install it. Enable it immediately to use it in the current window. After updating an installed plugin through the CLI, refresh the desktop Plugins page and confirm the running version in its details.
 2. Open Settings → Models → LMO (模型协作). To reuse an existing `local-model` provider, select it under the existing-provider import option and import its models. This reuses its Chat Completions URL, model catalog, and Harness credentials. Import again if its URL or catalog changes. You can also add APIs manually: enter the URL including its `/v1` or equivalent prefix and API key, then fetch models or enter their IDs. One configuration can include multiple APIs.
 3. Select exactly one lead model and at least one worker. Example intranet IDs are `DeepSeek-V4.1-Flash` for the lead and `qwen38-fp8` for the worker. Start with worker concurrency 2. Choose Test and save: the lead performs a streaming tool round trip, and workers perform a generation check. The Harness credential service stores keys.
-4. Open a new conversation and select **LMO-1.5** below the input. Select another model to leave LMO routing for that turn. Disable or uninstall LMO on the Plugins page to stop the plugin.
+4. Open a new conversation and select **LMO-2.0** below the input. Select another model to leave LMO routing for that turn. Disable or uninstall LMO on the Plugins page to stop the plugin.
 
 Installing the plugin does not require Python. Maintainers need Node.js 24 and npm. Run the following commands from the plugin directory. Archives are written to the repository's `.lmo` directory. The runtime package has no third-party npm dependencies.
 
