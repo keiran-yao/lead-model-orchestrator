@@ -563,6 +563,73 @@ window.__ModuleLoader__.load({
       return h('span', { style: subtle, title: names, 'aria-label': t('正在调用的模型', 'Models in use') }, names)
     }
 
+    function HealthStatus({ sessionId }: any) {
+      const [snapshot, setSnapshot] = useState<any>(null)
+      useEffect(() => {
+        setSnapshot(null)
+        if (!sessionId) return
+        const abort = new AbortController()
+        let timer: ReturnType<typeof setTimeout>
+        async function refresh() {
+          try {
+            const result = await api('health', { session: sessionId, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(2000)]) })
+            if (!abort.signal.aborted) setSnapshot({ session: sessionId, ...result })
+          } catch {
+            if (!abort.signal.aborted) setSnapshot(null)
+          }
+          if (!abort.signal.aborted) timer = setTimeout(refresh, 3000)
+        }
+        void refresh()
+        return () => { abort.abort(); clearTimeout(timer) }
+      }, [sessionId])
+      if (!sessionId) return null
+      const view = snapshot?.session === sessionId ? snapshot : null
+      const health = view?.health
+      const statuses: Record<string, [string, string, string]> = {
+        healthy: ['🟢', t('健康', 'Healthy'), t('近期样本充足，未观察到拥堵信号', 'Sufficient recent samples; no observed congestion')],
+        degraded: ['🟡', t('降级', 'Degraded'), t('观察到失败或并发额度降低', 'Observed failure or reduced concurrency')],
+        congested: ['🟠', t('拥堵', 'Congested'), t('当前资源冷却中', 'Resource cooldown active')],
+        severe: ['🔴', t('严重', 'Severe'), t('近期存在严重等待', 'Recent severe wait observed')],
+        unknown: ['⚫', t('未知', 'Unknown'), t('没有足够新鲜的观测数据', 'Insufficient fresh observations')],
+        quarantine: ['🔒', t('隔离', 'Quarantine'), t('有未确认终态或其他进程在途记录，新请求受阻', 'Unconfirmed or foreign in-flight record; new requests blocked')],
+      }
+      const strategyLabels: Record<string, string> = { classic: t('固定', 'Classic'), adaptive: t('动态', 'Adaptive'),
+        resilient: t('韧性', 'Resilient'), advanced: t('高级', 'Advanced') }
+      const strategy = strategyLabels[view?.turnStrategy ?? health?.strategy] ?? '—'
+      const actual: { model: string; rate?: number }[] = Array.isArray(view?.actual) ? view.actual : []
+      const models: { model: string; role: string; state: string; firstMs?: number; samples: number }[] = Array.isArray(health?.models) ? health.models : []
+      const rows = models.length ? models : [{ model: '', role: '', state: health?.quarantined > 0 ? 'quarantine' : 'unknown', samples: 0 }]
+      const chip = (row: typeof rows[number], i: number) => {
+        const [icon, label, reason] = statuses[health?.quarantined > 0 ? 'quarantine' : row.state] ?? statuses.unknown
+        return h('span', { key: i, title: (row.model ? row.model + ' · ' : '') + reason, style: {
+          display: 'inline-flex', alignItems: 'center', gap: 4, maxWidth: '100%', minWidth: 0,
+          padding: '1px 5px', borderRadius: 5, background: 'var(--dsw-alias-bg-module-platform, transparent)',
+        } }, h('span', { 'aria-hidden': true }, icon),
+        row.model && h('span', { style: { maxWidth: 116, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, row.model),
+        h('span', { style: { fontWeight: 500, whiteSpace: 'nowrap' } }, label))
+      }
+      const actualLabel = actual.length ? [...new Set(actual.map(row => row.model))].join(' · ') : '—'
+      const metric = (value: unknown, suffix: string) => typeof value === 'number' && Number.isFinite(value) && value > 0
+        ? value.toFixed(suffix === ' ms' ? 0 : 1) + suffix : '—'
+      return h('details', { 'data-lmo-health': true, style: { ...subtle, margin: 0, minWidth: 0, maxWidth: '100%' } },
+        h('summary', { style: { ...flow, gap: 5, cursor: 'pointer', listStyle: 'none', minWidth: 0 },
+          'aria-label': t('LMO 健康状态与策略', 'LMO health and strategy') },
+          h('span', { style: { fontWeight: 600 } }, 'LMO'), ...rows.map(chip),
+          h('span', { style: { whiteSpace: 'nowrap' } }, t('策略', 'Strategy') + ' ' + strategy),
+          h('span', { title: actualLabel, style: { maxWidth: 156, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+            t('调用', 'Calls') + ' ' + actualLabel), h('span', { 'aria-hidden': true }, '⌄')),
+        h('div', { style: { ...section, padding: 8, gap: 4 } },
+          h('span', null, t('本地调度快照', 'Local scheduler snapshot') + ' · ' +
+            t('等待', 'Waiting') + ' ' + (health?.queued ?? '—') + ' · ' + t('隔离', 'Held') + ' ' + (health?.quarantined ?? '—')),
+          ...models.map((row, i) => h('div', { key: 'm-' + i, style: { overflowWrap: 'anywhere' } },
+            row.model + ' · ' + (statuses[health?.quarantined > 0 ? 'quarantine' : row.state] ?? statuses.unknown)[2] +
+            ' · ' + t('首段', 'First segment') + ' ' + metric(row.firstMs, ' ms') +
+            ' · n=' + row.samples)),
+          ...actual.map((row, i) => h('div', { key: 'a-' + i }, row.model + ' · TPS ' + metric(row.rate, ' tok/s'))),
+          !actual.length && h('span', null, 'TPS —')))
+    }
+
+
     function LiveSpeed(props: any) {
       const models = useRunningModels(props)
       if (!models.length) return null
@@ -641,6 +708,9 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
           name: 'conversation.composer.dock', id: 'lmo-live-speed', order: -1,
         }, LiveSpeed))
+        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+          name: 'conversation.composer.dock', id: 'lmo-health-status', order: -2,
+        }, HealthStatus))
         ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
           name: 'tool.call.toolview', key: 'lmo_dispatch',
         }, Activity))

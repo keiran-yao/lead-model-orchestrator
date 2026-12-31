@@ -421,6 +421,41 @@ export class Router {
     }
   }
 
+  // Presentation-only snapshot. Never acquire resources, mutate a profile,
+  // read journal contents, probe a gateway, or influence routing decisions.
+  healthSnapshot(pool?: Pool) {
+    const now = this.now()
+    const quarantined = Math.max(this.quarantined, this.pendingCount())
+    const strategy = pool?.strategy ?? (pool ? 'classic' : undefined)
+    return {
+      strategy, quarantined, queued: this.waiters.size, active: this.active,
+      models: (pool ? [pool.primary, ...pool.workers] : []).map((model, index) => {
+        const endpoint = target(pool!, model)
+        const origin = new URL(endpoint.baseURL).origin
+        const domains = [endpoint.gatewayGroup ?? origin, endpoint.computeGroup ?? (endpoint.independent ? origin : 'shared')]
+        const groups = domains.map((domain, i) => this.groups.get((i ? 'compute-' : 'gateway-') + identity(domain).slice(0, 16)))
+          .filter((group): group is Group => !!group)
+        const profiles = ['read', 'lead', 'analysis', 'code', 'direct'].flatMap(kind => [0, 4096, 16384].map(cost =>
+          this.routes.get(this.profileKey(endpoint, model.id, kind, cost)))).filter((profile): profile is Profile => !!profile)
+        const buckets = profiles.map(profile => profile.samples.filter(sample => sample.at > now - 1_800_000 && sample.at <= now))
+        const fresh = buckets.flatMap(samples => samples.slice(-1)).filter(sample => now - sample.at < 30_000)
+        const last = fresh.filter(sample => !sample.failed).sort((a, b) => b.at - a.at)[0]
+        const samples = Math.max(0, ...buckets.map(bucket => bucket.length))
+        const enough = buckets.some(bucket => bucket.length >= 30 && bucket.at(-1) &&
+          !bucket.at(-1)!.failed && now - bucket.at(-1)!.at < 30_000)
+        const state = quarantined ? 'quarantine'
+          : strategy === 'classic' ? 'unknown'
+          : fresh.some(sample => sample.first >= 5000 || sample.elapsed >= 15000) ? 'severe'
+          : groups.some(group => group.until > now) ? 'congested'
+          : groups.some(group => group.cap < group.limit) || fresh.some(sample => sample.failed) ? 'degraded'
+          : enough ? 'healthy' : 'unknown'
+        return { model: model.id, role: index === 0 ? 'lead' : 'worker', state, samples: strategy === 'classic' ? 0 : samples,
+          ...(strategy !== 'classic' && last && Number.isFinite(last.first) && last.first >= 0 ? { firstMs: Math.round(last.first) } : {}) }
+      }),
+    }
+  }
+
+
   stats() {
     const now = this.now()
     return { active: this.active, queued: this.waiters.size, quarantined: Math.max(this.quarantined, this.pendingCount()), prefill: this.prefill,
