@@ -550,6 +550,16 @@ window.__ModuleLoader__.load({
         congested: ['#ff9c45', t('拥堵', 'Congested'), t('当前资源冷却中', 'Resource cooldown active')],
         severe: ['#ff6269', t('严重', 'Severe'), t('近期存在严重等待', 'Recent severe wait observed')],
         unknown: ['#a3afbf', t('未知', 'Unknown'), t('没有足够新鲜的观测数据', 'Insufficient fresh observations')],
+        'observed-ok': ['#39c77e', t('正常', 'Normal'), t('本会话最近一次请求正常结束，不代表长期健康', 'Latest call in this session completed normally; not a long-term health verdict')],
+        'observed-slow': ['#e5c04b', t('较慢', 'Slow'), t('首段等待、输出停顿或整包响应至少 5 秒', 'Observed first segment wait, output gap or buffered response of at least 5 s')],
+        'observed-busy': ['#ff9c45', t('拥堵', 'Busy'), t('最近一次请求被限流', 'Latest call was rate limited')],
+        'observed-error': ['#ff6269', t('异常', 'Error'), t('最近一次实际调用发生错误', 'Latest observed call failed')],
+        'observed-truncated': ['#e5c04b', t('截断', 'Truncated'), t('最近一次输出触达长度上限', 'Latest output reached its length limit')],
+        'observed-unconfirmed': ['#ff6269', t('未确认', 'Unconfirmed'), t('最近一次调用未取得可信正常终态', 'Latest call has no confirmed normal terminal')],
+        waiting: ['#a3afbf', t('等待', 'Waiting'), t('请求已发出，尚未取得首段', 'Dispatched; awaiting first segment')],
+        observing: ['#39c77e', t('生成中', 'Generating'), t('实际请求正在输出', 'Observed active output')],
+        stale: ['#a3afbf', t('已过期', 'Stale'), t('最近一次观测已超过 5 分钟', 'Last observation is older than 5 minutes')],
+        unobserved: ['#a3afbf', t('未观测', 'Unobserved'), t('本会话未观测该模型；没有主动探测', 'No model call observed in this session; no active probe')],
         quarantine: ['#d4a8ff', t('隔离', 'Quarantine'), t('有未确认终态或其他进程在途记录，新请求受阻', 'Unconfirmed or foreign in-flight record; new requests blocked')],
       }
       const strategyLabels: Record<string, string> = { classic: t('固定', 'Classic'), adaptive: t('动态', 'Adaptive'),
@@ -564,7 +574,16 @@ window.__ModuleLoader__.load({
       const models: ModelRow[] = Array.isArray(health?.models) ? health.models : []
       const fallback = (role: string): ModelRow => ({ model: '', role, state: 'unknown' })
       const rows = [models[0] ?? fallback('lead'), models[1] ?? fallback('worker')]
-      const stateOf = (row: ModelRow) => health?.quarantined > 0 ? 'quarantine' : (statuses[row.state] ? row.state : 'unknown')
+      type PassiveRow = { model: string; state: string; ageMs: number; firstMs?: number }
+      const passive: PassiveRow[] | undefined = Array.isArray(view?.passive) ? view.passive : undefined
+      const stateOf = (row: ModelRow) => {
+        if (health?.quarantined > 0 || row.state === 'quarantine') return 'quarantine'
+        if (['severe', 'congested', 'degraded'].includes(row.state)) return row.state
+        const evidence = passive?.find(call => call.model === row.model)
+        if (evidence && statuses[evidence.state]) return evidence.state
+        if (row.state === 'healthy') return 'healthy'
+        return passive && row.model ? 'unobserved' : statuses[row.state] ? row.state : 'unknown'
+      }
       const value = (x: unknown) => typeof x === 'number' && Number.isFinite(x) && x >= 0
       const number = (x: unknown, digits = 0) => value(x) ? Number(x).toLocaleString(navigator.language, { maximumFractionDigits: digits, minimumFractionDigits: digits }) : '—'
       const rateText = (rate?: number, estimated = false) => value(rate) && Number(rate) > 0 ? (estimated ? '≈' : '') + number(rate, 1) + ' tok/s' : '— tok/s'
@@ -597,11 +616,13 @@ window.__ModuleLoader__.load({
         const live = actual.filter(call => call.model === row.model)
         const activeTurn = observed.find(call => call.model === row.model)
         const recent = last.find(call => call.model === row.model)
+        const evidence = passive?.find(call => call.model === row.model)
         const info = [
           labelFor(row) + ' · ' + (row.role === 'lead' ? t('主模型', 'Lead') : t('次模型', 'Worker')),
           label + ' · ' + (currentStrategy === 'classic' && state === 'unknown' ? t('固定策略不采集自适应健康样本', 'Classic does not collect adaptive health samples') : reason),
           t('策略', 'Strategy') + ' ' + strategy,
           t('首段', 'First segment') + ' ' + (value(row.firstMs) ? number(row.firstMs) + ' ms' : '—') + ' · n=' + number(row.samples),
+          evidence ? t('本会话观测', 'Session observation') + ' · ' + t('首段', 'First segment') + ' ' + (value(evidence.firstMs) ? number(evidence.firstMs) + ' ms' : '—') + ' · ' + number(evidence.ageMs / 1000, 1) + ' s ' + t('前', 'ago') : '',
           live.length ? t('正在调用', 'Live call') + ' · ' + live.map(call => rateText(call.rate, call.estimated)).join(' / ') : '',
           activeTurn ? metrics(activeTurn, t('本轮', 'This turn')) : '',
           recent ? metrics(recent, t('上次', 'Last')) : '',
